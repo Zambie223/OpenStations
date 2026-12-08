@@ -1,0 +1,987 @@
+"""Creates or updates every Open Stations content asset, headlessly.
+
+Run from the project root with the editor closed:
+  UnrealEditor-Cmd.exe FactoryGame.uproject -run=pythonscript -script="<this file>" -unattended -nullrhi -nosplash
+
+Phase 2 assets (class paths are saved in save files: never rename them once a release is out):
+  /OpenStations/Buildable/SC_OpenStations                         build menu subcategory (Vehicles > Open Stations)
+  /OpenStations/Buildable/Base/Build_OS_<Piece>                   Blueprint child of the matching vanilla piece
+  /OpenStations/Buildable/Base/Desc_OS_<Piece>, Recipe_OS_<Piece> descriptor and build gun recipe
+  /OpenStations/Schematics/Schematic_OS_<Group>                   hidden custom schematics, granted in code when the
+                                                                  vanilla counterpart's recipe is available
+Phase 3 assets:
+  /OpenStations/Buildable/Pieces/Build_OS_<Piece>                 gantries, walkway, end stops, middle spans, tip cap
+                                                                  (AOSStationPiece), with Desc_/Recipe_ and the
+                                                                  Schematic_OS_Pieces unlock
+  Every base also gets an OS_GantrySlot attachment point (what gantries snap to).
+
+The bases still use the vanilla meshes (placeholders until the remix in Phase 4). Vanilla assets are only
+referenced, never copied. Everything is updated in place, so re-running is safe.
+"""
+import builtins
+
+import unreal
+
+MOD = "OpenStations"
+ROOT = f"/{MOD}"
+LOG_TAG = f"[{MOD}]"
+
+GAME = "/Game/FactoryGame"
+TRAIN = f"{GAME}/Buildable/Factory/Train/Station"
+BUILD_GUN = f"{GAME}/Equipment/BuildGun/BP_BuildGun.BP_BuildGun_C"
+BC_VEHICLES = f"{GAME}/Interface/UI/InGame/BuildMenu/BuildCategories/BC_Vehicles.BC_Vehicles_C"
+SC_TRAINS = f"{GAME}/Interface/UI/InGame/BuildMenu/BuildCategories/Sub_Transport/SC_Trains.SC_Trains_C"
+SCHEMATIC_CATEGORY = f"{GAME}/Schematics/SchematicCategories/SC_Logistics.SC_Logistics_C"
+UNLOCK_RECIPE = f"{GAME}/Unlocks/BP_UnlockRecipe.BP_UnlockRecipe_C"
+
+
+def vanilla(name):
+    return f"{TRAIN}/{name}.{name}_C"
+
+
+# Cargo bases come in every combination of an I/O layout and a port direction. Class names are saved in save files:
+# the first four (Freight, FreightBelow, Fluid, FluidBelow) predate the others and keep their names.
+#
+# The build menu has the mixed layout only, one entry per kind and port direction; the build mode key turns it into the
+# loading-only or unloading-only class of the same direction at construction (OSLayoutModes.cpp).
+# Those classes get no recipe: built ones keep the menu recipe (refunds, sampling), and the menu stays at 3 per kind.
+#
+# I/O layouts: whether each of the four ports is an input (True). AFGBuildableTrainPlatformCargo::BeginPlay sorts a
+# platform's ports by their direction (belts: mDirection, pipes: mPipeConnectionType), not by name (disassembled,
+# game CL 520140): belt inputs go into mStorageInputConnections and belt outputs get the platform's
+# inventory; pipe consumers go into mPipeInputConnections and producers into mPipeOutputConnections. So a layout only
+# changes the inherited ports' directions. Loading-only and unloading-only bases have their mode locked
+# (OSBaseHooks.cpp, from LoadLock in OpenStations::OneSidedBases).
+CARGO_LAYOUTS = {"": (True, True, False, False), "In": (True, True, True, True), "Out": (False, False, False, False)}
+# Port directions. Side: vanilla's ports on the deck's outer face (moved with the cut strip, SIDE_PORT_Y). Below: under
+# the deck, facing down, so lifts and pipes come up from below and platforms can sit side by side. Up: facing up.
+CARGO_DIRECTIONS = ("", "Below", "Up")
+SIDE_PORT_Y = 1200.0  # vanilla's side ports sit at Y 1600 facing +Y; they move with the cut strip (shifted -400)
+BELOW_Z = -100.0
+BELOW_ROWS_Y = (700.0, 1100.0)  # inside the one-sided deck (Y 290..1314); inputs at X -300, outputs at X +300 (as vanilla)
+FACING_DOWN = dict(roll=0.0, pitch=-90.0, yaw=0.0)  # keywords: unreal.Rotator's positional order is roll, pitch, yaw
+FACING_UP = dict(roll=0.0, pitch=90.0, yaw=0.0)
+# Up ports, from the vanilla freight and fluid platform meshes as our deck cuts them (measured): a raised block
+# up to Z 857 over base X -575..575, Y 1000..1200; on the outer strip, the vanilla port housings at X -400..-200 and
+# 200..400 up to Z 665. A lift's end is about 2.2 m square (SM_ConveyorLift_Bottom_01: extent 107 x 112, reaching 65 cm
+# below its connection). Lifts sit fully on the deck (Y 1088..1312, deck edge 1314), with their
+# bottoms 18 cm above the block. The gantry's tower stands in the middle of that block (two
+# ports on each side of it): the widest tower (station style, centred on cargo bases) reaches X +-296, so the lifts
+# stand at X +-452 (340..564) and +-686 (574..798). The outer two are past the block's ends (X +-575), on housings of
+# their own (UP_HOUSINGS). Under the station style's top (from base Z 1305) a lift has ~3.6 m; under the others' beams
+# (from base Z ~1694) ~7.5 m. Still to be checked in game with real lifts.
+UP_Y = 1200.0
+UP_Z = 940.0
+UP_X = (-686.0, -452.0, 452.0, 686.0)
+# Housings under the outer up ports: a painted beam (whole vanilla mesh, by reference) from the deck to the block's top.
+UP_HOUSING_TOP = 857.0
+UP_HOUSING_BOTTOM = 102.0
+UP_HOUSINGS = [("PortHousing0", -686.0), ("PortHousing1", 686.0)]
+# The four ports per kind, in CARGO_LAYOUTS order (vanilla component names).
+CARGO_PORTS = {"Freight": ("Input0", "Input1", "Output0", "Output1"),
+               "Fluid": ("PipeFactoryInput0", "PipeFactoryInput1", "PipeFactoryOutput0", "PipeFactoryOutput1")}
+
+
+def port_placement(direction, index):
+    """(location, rotation) of port number <index> for a port direction, or None for side ports (Y moved only)."""
+    if direction == "Below":
+        return (-300.0 if index < 2 else 300.0, BELOW_ROWS_Y[index % 2], BELOW_Z), FACING_DOWN
+    if direction == "Up":
+        return (UP_X[index], UP_Y, UP_Z), FACING_UP
+    return None
+
+
+CARGO_VANILLA = {"Freight": ("Build_TrainDockingStation", "Desc_TrainDockingStation", "Recipe_TrainDockingStation"),
+                 "Fluid": ("Build_TrainDockingStationLiquid", "Desc_TrainDockingStationLiquid", "Recipe_TrainDockingStationLiquid")}
+CARGO_WORDS = {"Freight": ("Freight", "freight cars", "belt"), "Fluid": ("Fluid Freight", "fluid freight cars", "pipe")}
+CARGO_MENU_ORDER = {"Freight": 1.0, "Fluid": 3.0}
+
+
+def cargo_texts(kind, layout, direction):
+    """(display name, description). Mixed: the menu entry, which also names the build modes."""
+    noun, cars, port = CARGO_WORDS[kind]
+    display = {"": f"{noun} Base", "In": f"{noun} Loading Base", "Out": f"{noun} Unloading Base"}[layout]
+    display += {"": "", "Below": " (Ports Below)", "Up": " (Ports Above)"}[direction]
+    what = {"": f"Loads and unloads {cars}.",
+            "In": f"Loads {cars} from four {port} inputs. Always loads: it has no outputs.",
+            "Out": f"Unloads {cars} to four {port} outputs. Always unloads: it has no inputs."}[layout]
+    where = {"": f"{port.capitalize()} ports on the side.",
+             "Below": f"{port.capitalize()} ports underneath, so platforms can sit side by side.",
+             "Up": f"{port.capitalize()} ports facing up along the outer edge, for "
+                   f"{'lifts' if port == 'belt' else 'pipes'} coming down from above."}[direction]
+    hint = (" Use the build mode key for a loading-only (four inputs) or unloading-only (four outputs) version."
+            if layout == "" else "")
+    return display, f"{what} {where}{hint}"
+
+
+# piece -> (vanilla build, vanilla descriptor, vanilla recipe, display name, description,
+#           cargo (kind, layout, direction) or None, menu order)
+PIECES = {
+    "Station": ("Build_TrainStation", "Desc_TrainStation", "Recipe_TrainStation", "Station Base",
+                "The train station base of an Open Stations platform. Trains stop here and it powers the track. "
+                "Gantries and walkways snap onto it.", None, 0),
+    # Mirror of Station: deck on -Y (Modular Stations 2.0 has both hands for station bases; cargo/empty are one hand).
+    "StationRight": ("Build_TrainStation", "Desc_TrainStation", "Recipe_TrainStation", "Station Base (Mirrored)",
+                     "A station with its deck on the other side of the track, for back-to-back pairs.", None, 0.5),
+}
+CARGO_PIECES = {"Freight": [], "Fluid": []}  # with a recipe and menu entry (mixed layout)
+LAYOUT_ONLY = []  # built through the build mode key only (no recipe)
+for _kind, _vanilla in CARGO_VANILLA.items():
+    for _layout_index, _layout in enumerate(CARGO_LAYOUTS):
+        for _direction_index, _direction in enumerate(CARGO_DIRECTIONS):
+            _name = f"{_kind}{_layout}{_direction}"
+            PIECES[_name] = (*_vanilla, *cargo_texts(_kind, _layout, _direction), (_kind, _layout, _direction),
+                             CARGO_MENU_ORDER[_kind] + 0.1 * _direction_index)
+            (LAYOUT_ONLY if _layout else CARGO_PIECES[_kind]).append(_name)
+PIECES["Empty"] = ("Build_TrainPlatformEmpty", "Desc_TrainPlatformEmpty", "Recipe_TrainPlatformEmpty", "Empty Platform Base",
+                   "A platform with no function, to fill gaps in a station.", None, 5)
+CARGO = tuple(CARGO_PIECES["Freight"] + CARGO_PIECES["Fluid"] + LAYOUT_ONLY)
+
+# Our schematic -> pieces it unlocks. Must match OpenStations::UnlockRules (OpenStationsConstants.h).
+SCHEMATICS = {
+    "Station": ("Station Base", ["Station", "StationRight"]),
+    "Freight": ("Freight Bases", CARGO_PIECES["Freight"]),
+    "Fluid": ("Fluid Freight Bases", CARGO_PIECES["Fluid"]),
+    "Empty": ("Empty Platform Base", ["Empty"]),
+}
+
+# ---- Phase 3: gantries, walkway, end stops ----------------------------------------------------------------------
+PIECE_CLASS = "/Script/OpenStations.OSStationPiece"
+ATTACH = "/Script/OpenStations.OSAttach_{}"
+STEEL_BEAM = f"{GAME}/Resource/Parts/SteelPlate/Desc_SteelPlate.Desc_SteelPlate_C"  # internal name of the Steel Beam
+STEEL_PIPE = f"{GAME}/Resource/Parts/SteelPipe/Desc_SteelPipe.Desc_SteelPipe_C"
+IRON_PLATE = f"{GAME}/Resource/Parts/IronPlate/Desc_IronPlate.Desc_IronPlate_C"
+IRON_ROD = f"{GAME}/Resource/Parts/IronRod/Desc_IronRod.Desc_IronRod_C"
+
+# Piece space (cm). A base has one gantry slot, on its deck side; a gantry's socket is its origin, at its foot. Pieces are 16 m along the track (X), like the bases.
+
+# Kit sets. A gantry's foot (pivot) is where Modular Stations put theirs, so converted gantries resolve by position:
+# (Y, Z) in base space on station/empty bases (S) and freight/fluid bases (C). The gantry and walkway Blueprints carry
+# both sets (components tagged OSKit_S / OSKit_C); AOSStationPiece shows the set for its base kind. Both sets end in
+# the same place in base space: the beam (the vanilla gantry's, at its vanilla height) reaches the pair midpoint (base
+# Y -400), so rows of mixed bases line up and the middle pieces need one height.
+KIT_SETS = {"S": (972.0, 0.0), "C": (1095.0, 740.0)}
+KIT_TAG = {"S": "OSKit_S", "C": "OSKit_C", "K": "OSKit_K"}
+# Walkways have a third set: the narrow catwalk on a crane gantry (Freight/Fluid Platform gantry on a freight/fluid base).
+WALKWAY_KITS = ("S", "C", "K")
+PAIR_MID_BASE_Y = 400.0      # base space: beams reach Y -400, the midpoint between two back-to-back tracks
+MIDDLE_SLOT_BASE_Z = 1850.0  # base space: Modular Stations' middle position is (0, -800, 1850) (measured in a converted save)
+# Gantry styles: the vanilla gantry each is cut from (OSRuntimeSlice.cpp), and the height of its beam's underside (base
+# Z; measured on the vanilla meshes): station platform, freight platform, fluid platform.
+STYLES = ("Station", "Freight", "Fluid")
+BEAM_UNDERSIDE = {"Station": 1760.0, "Freight": 1694.0, "Fluid": 1694.0}
+# Beam end: tagged parts a gantry shows while nothing continues its beam (AOSStationPiece::UpdateBeamEnd).
+BEAM_END_TAG = "OSBeamEnd"
+
+
+def kit_geometry(kit):
+    """(reach from the foot to the pair midpoint, middle slot location), in the gantry's frame."""
+    foot_y, foot_z = KIT_SETS[kit]
+    reach = foot_y + PAIR_MID_BASE_Y
+    middle_slot = (0.0, -(foot_y + 2.0 * PAIR_MID_BASE_Y), MIDDLE_SLOT_BASE_Z - foot_z)
+    return reach, middle_slot
+
+# Gantry mounting points, matching Modular Stations 2.0 (measured from converted pieces in convert test t4, to +-2 cm),
+# so converted gantries and walkways resolve to our slots by position: (Y on the deck, Z) per base kind, mirrored
+# to -Y with yaw 180 for the other side.
+BASE_GANTRY_SLOT = {"Station": (972.0, 0.0), "StationRight": (972.0, 0.0), "Empty": (972.0, 0.0),
+                    **{name: (1095.0, 740.0) for name in CARGO}}
+
+
+def has_gantry_slot(piece):
+    """Bases with ports above take no gantry."""
+    return not (piece in PIECES and len(PIECES[piece]) > 5 and PIECES[piece][5] and PIECES[piece][5][2] == "Up")
+WALKWAY_ON_GANTRY = (0.0, -372.0, 0.0)  # a walkway's pivot relative to its gantry's pivot (Modular Stations 2.0)
+
+# One-sided bases (Modular Stations 2.0 geometry, measured in survey s2): the track at Y=0, the deck from the track's
+# edge (Y 290) out to Y 1314, on +Y, or -Y for the mirrored station. Back to back, two bases' tracks are 8 m apart.
+DECK_SIDE = {"StationRight": -1.0}  # default +1
+ONE_SIDED = ("Station", "StationRight", "Empty") + CARGO
+# Deck asset per base: the shipped slab, which OSRuntimeSlice.cpp fills at load. Already in the base's frame. Empty uses
+# the station deck.
+DECK_SLICE = {"Station": "Deck_Station", "StationRight": "Deck_StationRight", "Empty": "Deck_Station",
+              **{name: f"Deck_{PIECES[name][5][0]}" for name in CARGO}}
+MESH_DIR = f"{ROOT}/Meshes"
+# The shipped meshes hold no game geometry: plain boxes (min, max), roughly the piece's size, which show only if the
+# runtime cut fails. The cuts are in OSRuntimeSlice.cpp (same names: SM_OS_<name>).
+def _deck(y0, y1):
+    return ((-800.0, y0, 0.0), (800.0, y1, 101.0))
+
+
+PLACEHOLDER_MESHES = {"Deck_Station": _deck(415.0, 1310.0), "Deck_StationRight": _deck(-1310.0, -415.0),
+                      "Deck_Freight": _deck(400.0, 1313.0), "Deck_Fluid": _deck(400.0, 1308.0)}
+for _style in STYLES:
+    _under = BEAM_UNDERSIDE[_style]
+    for _kit, (_, _foot_z) in KIT_SETS.items():
+        _reach = KIT_SETS[_kit][0] + PAIR_MID_BASE_Y
+        PLACEHOLDER_MESHES[f"Gantry_{_style}_{_kit}"] = ((-225.0, -_reach, max(102.0, 857.0 * (_kit == "C")) - _foot_z),
+                                                         (225.0, 110.0, 2005.0 - _foot_z))
+    PLACEHOLDER_MESHES[f"Span_{_style}"] = ((-225.0, -400.0, _under - MIDDLE_SLOT_BASE_Z), (225.0, 400.0, 2005.0 - MIDDLE_SLOT_BASE_Z))
+    PLACEHOLDER_MESHES[f"BeamEnd_{_style}"] = ((-225.0, -45.0, _under - MIDDLE_SLOT_BASE_Z), (225.0, 400.0, 2005.0 - MIDDLE_SLOT_BASE_Z))
+# Walkway: the tower's catwalk floor (OSRuntimeSlice.cpp: raised 6 m on cargo bases).
+PLACEHOLDER_MESHES["Walkway_S"] = ((-800.0, -180.0, 740.0), (800.0, 284.0, 800.0))
+PLACEHOLDER_MESHES["Walkway_C"] = ((-800.0, -180.0, 600.0), (800.0, 592.0, 660.0))
+PLACEHOLDER_MESHES["Walkway_K"] = ((-800.0, 272.0, 600.0), (800.0, 592.0, 660.0))
+PLACEHOLDER_MESHES["NameSign"] = ((-22.0, -572.0, -92.0), (22.0, 572.0, 92.0))
+PLACEHOLDER_MATERIAL = "/Game/FactoryGame/Buildable/-Shared/Material/MI_Factory_01"
+SEED_MESH = "/Engine/BasicShapes/Cube"  # duplicated, then rebuilt as our slab (Python has no StaticMesh factory)
+# Vanilla cargo visuals to hide (kept as components: code looks some of them up). The container box stays (the cargo
+# slide's target, OSCargoSlideComponent.cpp). The ladders stood outside the new footprint or inside the deck block.
+CARGO_HIDE = ["FGColoredInstanceMeshProxy", "MainMesh_skl", "SkeletalMeshProxy", "BP_LadderComponent"]
+# The container box hangs from the hidden crane skeleton (MainMesh_skl, pose frozen while hidden). The deck is vanilla's
+# outer strip moved 400 cm toward the track, so the skeleton moves with it: unmoved, the box sat at base Y 790..1462
+# (dev53 PARTS), covering the outer port housings and 1.5 m past the deck's edge. Moved, it sits
+# on the deck's cradle where vanilla has it relative to its platform. Vanilla gives the box no collision (it is a crane
+# part there); here it stands still on the deck, so it blocks like the deck (its mesh has one simple box).
+CARGO_SKELETON_SHIFT_Y = -400.0
+CARGO_BOX = {"Freight": "SM_DockingContainer_01", "Fluid": "SM_DockingContainerLiquid_01"}
+POWER_ON_DECK = (0.0, 1200.0, 840.0)  # vanilla: (0, 2025, 1665) on the hidden building
+# Station bases: the name sign (vanilla's own board and screens, smaller) on two legs at the deck's outer edge, beside where
+# a gantry's tower stands (X -774..241), and a wall outlet standing on it for the station's power lines. Low, so a station
+# without a gantry needs no headroom. On the mirrored station the positions are mirrored (X and Y negated); the rotations
+# stay, so the sign faces the same actor-local way on both.
+SIGN_SCALE = 0.45                      # the board: 5.2 m x 0.83 m
+SIGN_LEGS_X = (320.0, 720.0)
+SIGN_Y = 1170.0                        # the deck's flat top ends at Y 1235 (its edge steps down); gantry clearance to 1122
+SIGN_LEG_MESH = f"{GAME}/Buildable/Factory/SignPole/Mesh/SM_SignPole_200cm"
+DECK_TOP = 100.0
+SIGN_LEG_HEIGHT = 240.0                # room to walk under the board
+SIGN_BOARD_HALF = SIGN_SCALE * PLACEHOLDER_MESHES["NameSign"][1][2]
+SIGN_CENTRE_Z = DECK_TOP + SIGN_LEG_HEIGHT + SIGN_BOARD_HALF
+OUTLET_MESH = f"{GAME}/Buildable/Factory/PowerPoleWall/Mesh/SM_PowerPoleWall_MK1"
+OUTLET_Z = SIGN_CENTRE_Z + SIGN_BOARD_HALF - 11.0   # its wall face is at mesh X 11; pitched up, that is its foot
+OUTLET_WIRE = 80.0                     # the vanilla wall outlet's wire point, along mesh X
+OUTLET_LINKS = 4                       # as the vanilla Mk.1 wall outlet (vanilla stations: 1, or 2 with daisy chaining)
+
+
+# Slot yaw: the game's attachment snapping turns the snapping piece to face AGAINST the slot (its yaw = slot yaw + 180,
+# our sockets being at yaw 0). Measured in the dev25 showcase: with slot yaw 0 every gantry came out at yaw 180 on a
+# yaw-0 base, reaching out over its own deck instead of over the track, unlike Modular Stations' (and converted) gantries
+# at yaw 0, and end stops, spans and caps came out turned against their gantry. So a slot whose piece should face the
+# same way as its parent has yaw 180.
+SAME_WAY = 180.0
+OPPOSITE_WAY = 0.0
+
+
+def gantry_points():
+    """A gantry's attachment points: socket and walkway slot (shared), a middle slot per kit set."""
+    points = [("OS_Socket", "GantrySocket", (0.0, 0.0, 0.0), 0.0, None),
+              ("OS_TopSlot", "GantryTopSlot", WALKWAY_ON_GANTRY, SAME_WAY, None)]
+    for kit in KIT_SETS:
+        _, middle_slot = kit_geometry(kit)
+        # Over the next track; a span hangs here, facing like the gantry (its +Y back at it).
+        points.append((f"OS_MiddleSlot_{kit}", "GantryMiddleSlot", middle_slot, SAME_WAY, kit))
+    return points
+
+
+# name -> (kind, display, description, cost, clearance box (centre, size),
+#          attachment points [(component, type, location, yaw, kit set or None)])
+# Clearance (piece space): the tower only for gantries (the beam meets the partner's, spans hang off its end), the
+# catwalk for walkways (S floor at Z 740..800, C at 600..660, railings ~1 m), the beam section for spans.
+# Gantry tower, measured from the cut meshes (piece X): Station S -774..241, Station C -791..425, Freight/Fluid S
+# -418..423, Freight/Fluid C -239..227. The box stays 10 cm inside the base's 16 m (X +-800): dev38's -820..280 reached
+# 20 cm into the next base and every gantry next to a neighbour on that side failed with FGCDEncroachingClearance.
+GANTRY_CLEARANCE = ((-180.0, 0.0, 900.0), (1220.0, 300.0, 1600.0))  # X -790..430
+# Player-facing style names: after the game building each style comes from. The internal names
+# (STYLES) are the short forms, in class and mesh names. Older builds named them Square/Round.
+STYLE_NAME = {"Station": "Station", "Freight": "Freight Platform", "Fluid": "Fluid Platform"}
+STYLE_SOURCE = {"Station": "Train Station", "Freight": "Freight Platform", "Fluid": "Fluid Freight Platform"}
+STATION_PIECES = {}
+# Gantries that bring the vanilla crane to a freight or fluid base (OSCraneDrive); the Station style keeps the side loader.
+CRANE_GANTRIES = ("Gantry_Freight", "Gantry_Fluid")
+for _style in STYLES:
+    STATION_PIECES[f"Gantry_{_style}"] = (
+        "GANTRY", f"{STYLE_NAME[_style]} Gantry",
+        f"The gantry of the game's {STYLE_SOURCE[_style]}, over the track. Snaps onto an Open Stations base; using it opens "
+        f"the station or platform below. Built on a base that has a base back to back with it, it also builds the matching "
+        f"gantry on that base, for free (dismantling that one refunds nothing). Its beam end closes by itself where nothing "
+        f"continues it." + (" On a freight or fluid base it brings the platform's crane, which then moves the containers over "
+                            "the top instead of the side loader." if f"Gantry_{_style}" in CRANE_GANTRIES else ""),
+        [(STEEL_BEAM, 6), (STEEL_PIPE, 6)],
+        GANTRY_CLEARANCE,
+        gantry_points())
+    STATION_PIECES[f"Span_{_style}"] = (
+        "SPAN", f"{STYLE_NAME[_style]} Middle Span",
+        f"An 8 m section of a {STYLE_NAME[_style]} Gantry's beam over a through track, between two gantries. Snaps onto "
+        f"a gantry's middle slot, over the next track; using it opens the station or platform of its gantry.",
+        [(STEEL_BEAM, 4), (STEEL_PIPE, 4)],
+        ((0.0, 0.0, 0.0), (1600.0, 760.0, 300.0)),
+        [("OS_Socket", "MiddleSocket", (0.0, 0.0, 0.0), 0.0, None)])
+STATION_PIECES["Walkway"] = (
+    "WALKWAY", "Gantry Walkway", "The catwalk on a gantry's tower. Snaps onto a gantry. On a Freight or Fluid Platform "
+    "gantry over a freight or fluid base it is a narrower one, clear of the crane.",
+    [(IRON_PLATE, 4), (IRON_ROD, 4)],
+    ((0.0, 52.0, 730.0), (1580.0, 460.0, 340.0)),
+    [("OS_Socket", "WalkwaySocket", (0.0, 0.0, 0.0), 0.0, None)])
+STATION_PIECE_ORDER = ["Gantry_Station", "Gantry_Freight", "Gantry_Fluid", "Walkway", "Span_Station", "Span_Freight", "Span_Fluid"]
+PIECES_SCHEMATIC = "Pieces"
+
+# ---- Visuals: cut from the vanilla gantries at runtime (OSRuntimeSlice.cpp) ------------------------------------------
+# Each piece shows our placeholder meshes (SM_OS_<name>, plain boxes) whose data the game replaces at engine start.
+BEAM = f"{GAME}/Buildable/Building/Pillars/Mesh/SM_Beam_01"  # whole vanilla mesh by reference (top-port housings)
+
+
+def placeholder(name):
+    return f"{MESH_DIR}/SM_OS_{name}"
+
+
+# Lights: two per gantry under its beam (over the deck and over the
+# track) and two per span, on at night while their station has power (AOSStationPiece::UpdateLights; the server decides,
+# AOpenStationsSubsystem::UpdateStationLights), no power draw of their own, a Mod Option turns them off. Fixture:
+# vanilla's ceiling light panel by reference (SM_CeilingLights_01, 10.9 x 12 m, pivot at its top) scaled to 2.7 x 3 m
+# to sit under the 4.5 m wide beams; it glows only while lit (the C++ sets its material's emissive). The light is a spot
+# light pointing down from it: no shadows, culled with distance. dev33's 8000 cd / 55 degrees washed the deck white and
+# lit the posts like tubes.
+LIGHT_FIXTURE = f"{GAME}/Buildable/Factory/CeilingLight/Mesh/SM_CeilingLights_01"
+LIGHT_FIXTURE_SCALE = (0.25, 0.25, 0.4)
+LIGHT_FIXTURE_DEPTH = 34.0   # the scaled fixture reaches this far below its pivot
+LIGHT_FIXTURE_TOP = 3.0      # and this far above it
+LIGHT_TAG = "OSLight"
+LIGHT_GANTRY_Y = {"S": (-300.0, -1000.0), "C": (-300.0, -1000.0)}  # base Y 672 / -28 (S), 795 / 95 (C)
+LIGHT_SPAN_Y = (200.0, -200.0)
+LIGHT_SETTINGS = dict(intensity=3000.0, attenuation_radius=2200.0, inner_cone_angle=30.0, outer_cone_angle=45.0,
+                      max_draw_distance=15000.0, max_distance_fade_range=2000.0)
+LIGHT_COLOR = (255, 244, 227)  # the vanilla fixture's emissive colour (MI_CeilingLight_01: FFF4E3)
+
+
+def light_anchors(name):
+    """[(fixture pivot location, kit set or None)]: each fixture's top 1 cm under its beam."""
+    if name.startswith("Gantry_"):
+        under = BEAM_UNDERSIDE[name.split("_", 1)[1]]
+        return [((0.0, y, under - KIT_SETS[kit][1] - LIGHT_FIXTURE_TOP - 1.0), kit)
+                for kit in KIT_SETS for y in LIGHT_GANTRY_Y[kit]]
+    if name.startswith("Span_"):
+        under = BEAM_UNDERSIDE[name.split("_", 1)[1]]
+        return [((0.0, y, under - MIDDLE_SLOT_BASE_Z - LIGHT_FIXTURE_TOP - 1.0), None) for y in LIGHT_SPAN_Y]
+    return []
+
+
+def light_component_names(name):
+    """(fixture name, spot light name) per anchor: Light<set><index> / LightSpot<set><index>, counted per set."""
+    counts = {}
+    names = []
+    for _, kit in light_anchors(name):
+        key = kit or ""
+        index = counts.get(key, 0)
+        names.append((f"Light{key}{index:02d}", f"LightSpot{key}{index:02d}"))
+        counts[key] = index + 1
+    return names
+
+
+def light_tags(kit):
+    return ([KIT_TAG[kit]] if kit else []) + [LIGHT_TAG]
+
+
+def kit_for(name):
+    """[(mesh, location, yaw, scale, kit set or None, extra tags)]"""
+    if name.startswith("Gantry_"):
+        style = name.split("_", 1)[1]
+        parts = [(placeholder(f"Gantry_{style}_{kit}"), (0.0, 0.0, 0.0), 0.0, (1.0, 1.0, 1.0), kit, []) for kit in KIT_SETS]
+        # The beam end, on the middle slot (same frame as a span), per kit set.
+        parts += [(placeholder(f"BeamEnd_{style}"), kit_geometry(kit)[1], 0.0, (1.0, 1.0, 1.0), kit, [BEAM_END_TAG]) for kit in KIT_SETS]
+        return parts
+    if name.startswith("Span_"):
+        return [(placeholder(name), (0.0, 0.0, 0.0), 0.0, (1.0, 1.0, 1.0), None, [])]
+    parts = [(placeholder(f"Walkway_{kit}"), (0.0, 0.0, 0.0), 0.0, (1.0, 1.0, 1.0), kit, []) for kit in WALKWAY_KITS]
+    # The cargo catwalks' ladder from the ground up the base's back wall: the game's ladder segments, stacked.
+    for kit in CARGO_WALKWAY_KITS:
+        parts += [(LADDER_MESH, (BACK_LADDER_X, BACK_LADDER_MESH_Y, -KIT_SETS["C"][1] + LADDER_SEGMENT * index), 180.0,
+                   (1.0, 1.0, 1.0), kit, []) for index in range(BACK_LADDER_SEGMENTS)]
+    return parts
+
+
+# Walkways: a climbable ladder (the vanilla station's own ladder component class) on the catwalk's ladder, per kit set
+# that has one; the narrow catwalk (K) has no ladder mesh. The vanilla station's -Y ladder box is at (410, -1215, 460),
+# yaw -90, scale (1, 1.08, 11) of the class's 32 cm box (Z 108..812). In the walkway's frame (OSRuntimeSlice.cpp
+# WalkwayRecipe: + (0, 1004, ShiftZ), then turned 180): (-410, 211, 460 + ShiftZ), yaw 90; ShiftZ 0 (S), -140 (C).
+LADDER_CLASS = "/Game/FactoryGame/Buildable/-Shared/Ladder/BP_LadderComponent.BP_LadderComponent_C"
+WALKWAY_LADDERS = {"S": (-410.0, 211.0, 460.0), "C": (-410.0, 211.0, 320.0)}
+LADDER_YAW = 90.0
+LADDER_SCALE = (1.0, 1.0800781, 11.0)
+# The cargo catwalks (C, K; floor top base Z 1400, back edge base Y 1315) are reached from the ground by a ladder up the
+# base's back wall (its housing reaches base Y 1314 at most), at X -340: clear of the crane tower (X +-219) and the
+# station gantry's column (+-296). Walkway frame on cargo bases = base - (0, 723, 740). The game's own ladder: 2 m
+# segments (SM_Ladder_2m_01, X +-39, Y -1..11), turned so their back faces the wall, 7 from the ground to the floor; its
+# box (the class's 32 cm box scaled) 64 cm deep in front of them, 80 wide, base Z 0..1420 (20 above the floor, as
+# vanilla's). The back railing has a gap over it (OSRuntimeSlice.cpp BackLadderX).
+CARGO_WALKWAY_KITS = ("C", "K")
+LADDER_MESH = "/Game/FactoryGame/Buildable/Building/Ladder/Mesh/SM_Ladder_2m_01"
+LADDER_SEGMENT = 200.0
+BACK_LADDER_X = -340.0
+BACK_LADDER_SEGMENTS = 7
+BACK_LADDER_MESH_Y = 1327.0 - 723.0
+BACK_LADDER_BOX = ((BACK_LADDER_X, 1354.0 - 723.0, 710.0 - 740.0), -90.0, (1.0, 1.25, 710.0 / 32.0))
+
+
+def ladders_for(name):
+    """[(component name, location, yaw, scale, kit)] of a piece's ladders."""
+    if name != "Walkway":
+        return []
+    out = [(f"KitLadder{kit}0", location, LADDER_YAW, LADDER_SCALE, kit) for kit, location in WALKWAY_LADDERS.items()]
+    location, yaw, scale = BACK_LADDER_BOX
+    out += [(f"KitLadder{kit}1", location, yaw, scale, kit) for kit in CARGO_WALKWAY_KITS]
+    return out
+
+
+def kit_component_names(name):
+    """Component name per kit part: Kit<set><index> (set letter only for tagged parts), counted per set."""
+    counts = {}
+    names = []
+    for part in kit_for(name):
+        key = part[4] or ""
+        names.append(f"Kit{key}{counts.get(key, 0):02d}")
+        counts[key] = counts.get(key, 0) + 1
+    return names
+
+
+# Station bases: the vanilla station building's leftovers (ladders, signs, indicator) are hidden with its mesh.
+STATION_HIDE = ["BP_LadderComponent1", "BP_LadderComponent2", "Name", "Name_back", "BP_ProductionIndicatorInstanced"]
+
+
+def fail(message):
+    unreal.log_error(f"{LOG_TAG} {message}")
+    raise RuntimeError(message)
+
+
+def info(message):
+    unreal.log(f"{LOG_TAG} {message}")
+
+
+def must_load_class(path):
+    cls = unreal.load_class(None, path)
+    if cls is None:
+        fail(f"Could not load class {path}")
+    return cls
+
+
+def generated_class_of(blueprint, asset_path, name):
+    try:
+        cls = unreal.BlueprintEditorLibrary.generated_class(blueprint)
+        if cls is not None:
+            return cls
+    except Exception as error:  # library may be unavailable; fall back to loading by path
+        unreal.log_warning(f"{LOG_TAG} BlueprintEditorLibrary.generated_class failed: {error}")
+    return unreal.load_class(None, f"{asset_path}.{name}_C")
+
+
+def get_or_create_blueprint(directory, name, parent_class):
+    """Loads first: in the headless commandlet the asset registry has not scanned the plugin, so does_asset_exist()
+    reports False for assets that exist and create_asset() would collide with them."""
+    path = f"{directory}/{name}"
+    blueprint = unreal.load_asset(path)
+    if blueprint is None:
+        factory = unreal.BlueprintFactory()
+        factory.set_editor_property("parent_class", parent_class)
+        blueprint = unreal.AssetToolsHelpers.get_asset_tools().create_asset(name, directory, unreal.Blueprint, factory)
+        if blueprint is None:
+            fail(f"create_asset returned None for {path}")
+        info(f"Created {path}")
+    cls = generated_class_of(blueprint, path, name)
+    if cls is None:
+        fail(f"No generated class for {path}")
+    cdo = unreal.get_default_object(cls)
+    cdo.modify()
+    return blueprint, cls, cdo
+
+
+def make_placeholder_mesh(name):
+    """Builds /OpenStations/Meshes/SM_OS_<name>: a plain box of ours. OSRuntimeSlice.cpp replaces its mesh data at load."""
+    asset_path = f"{MESH_DIR}/SM_OS_{name}"
+    if unreal.EditorAssetLibrary.does_asset_exist(asset_path):
+        unreal.EditorAssetLibrary.delete_asset(asset_path)
+    mesh = unreal.EditorAssetLibrary.duplicate_asset(SEED_MESH, asset_path)
+    if mesh is None:
+        fail(f"could not create {asset_path}")
+    material = unreal.load_asset(PLACEHOLDER_MATERIAL)
+    if material is None:
+        fail(f"{name}: material {PLACEHOLDER_MATERIAL} missing")
+    slot = unreal.StaticMaterial(material_interface=material, material_slot_name="Placeholder")
+    mesh.set_editor_property("static_materials", [slot])
+    lo, hi = PLACEHOLDER_MESHES[name]
+    desc = unreal.StaticMesh.create_static_mesh_description(mesh)
+    group = desc.create_polygon_group()
+    desc.set_polygon_group_material_slot_name(group, slot.get_editor_property("material_slot_name"))
+    for axis in range(3):
+        u, v = (axis + 1) % 3, (axis + 2) % 3
+        for outward, bound in ((-1.0, lo), (1.0, hi)):
+            corners = []
+            for cu, cv in ((lo[u], lo[v]), (hi[u], lo[v]), (hi[u], hi[v]), (lo[u], hi[v])):
+                point = [0.0, 0.0, 0.0]
+                point[axis], point[u], point[v] = bound[axis], cu, cv
+                corners.append(point)
+            # The mesh build's face normal is (P2-P0)x(P1-P0): this corner order faces -axis, so flip it for the + side.
+            if outward > 0:
+                corners.reverse()
+            ids = []
+            for point in corners:
+                vertex = desc.create_vertex()
+                desc.set_vertex_position(vertex, unreal.Vector(*point))
+                instance = desc.create_vertex_instance(vertex)
+                desc.set_vertex_instance_uv(instance, unreal.Vector2D(point[u] / 400.0, point[v] / 400.0), 0)
+                ids.append(instance)
+            desc.create_triangle(group, [ids[0], ids[1], ids[2]])
+            desc.create_triangle(group, [ids[0], ids[2], ids[3]])
+    body_setup = mesh.get_editor_property("body_setup")
+    if body_setup is None:
+        fail(f"{asset_path}: the seed mesh has no body setup")
+    body_setup.set_editor_property("collision_trace_flag", unreal.CollisionTraceFlag.CTF_USE_COMPLEX_AS_SIMPLE)
+    mesh.build_from_static_mesh_descriptions([desc], False, False)  # full build: the cook needs the source model
+    save(mesh, f"SM_OS_{name}")
+    info(f"SM_OS_{name}: placeholder box {lo}..{hi}")
+    return mesh
+
+
+def save(asset, label):
+    if not unreal.EditorAssetLibrary.save_loaded_asset(asset, False):
+        fail(f"Saving {label} failed")
+    info(f"Saved {label}")
+
+
+def item_amount(item_class, amount):
+    value = unreal.ItemAmount()
+    value.set_editor_property("item_class", item_class)
+    value.set_editor_property("amount", amount)
+    return value
+
+
+def set_produced_in(recipe_cdo, path):
+    """mProducedIn is TArray<TSoftClassPtr<UObject>>; accept whichever form this Python binding wants."""
+    errors = []
+    for candidate in (lambda: [must_load_class(path)], lambda: [unreal.SoftClassPath(path)]):
+        try:
+            recipe_cdo.set_editor_property("m_produced_in", candidate())
+            return
+        except Exception as error:
+            errors.append(str(error))
+    fail(f"Could not set m_produced_in: {errors}")
+
+
+def inherited_component(blueprint, variable_name):
+    """The child Blueprint's own editable template of an inherited component (created on first access)."""
+    sds = unreal.get_engine_subsystem(unreal.SubobjectDataSubsystem)
+    lib = unreal.SubobjectDataBlueprintFunctionLibrary
+    for handle in sds.k2_gather_subobject_data_for_blueprint(blueprint):
+        data = lib.get_data(handle)
+        if str(lib.get_variable_name(data)) == variable_name:
+            template = lib.get_object_for_blueprint(data, blueprint)
+            if template is None:
+                fail(f"No editable template for inherited component {variable_name}")
+            return template
+    names = [str(lib.get_variable_name(lib.get_data(h))) for h in sds.k2_gather_subobject_data_for_blueprint(blueprint)]
+    fail(f"Component {variable_name} not found; components: {names}")
+
+
+def legs_components(blueprint):
+    """The Blueprint's editable templates of its (inherited) factory legs components."""
+    sds = unreal.get_engine_subsystem(unreal.SubobjectDataSubsystem)
+    lib = unreal.SubobjectDataBlueprintFunctionLibrary
+    found = []
+    for handle in sds.k2_gather_subobject_data_for_blueprint(blueprint):
+        template = lib.get_object_for_blueprint(lib.get_data(handle), blueprint)
+        if template is not None and template.get_class().get_name() == "FGFactoryLegsComponent":
+            found.append(template)
+    return found
+
+
+def find_subobject(blueprint, name):
+    sds = unreal.get_engine_subsystem(unreal.SubobjectDataSubsystem)
+    lib = unreal.SubobjectDataBlueprintFunctionLibrary
+    for handle in sds.k2_gather_subobject_data_for_blueprint(blueprint):
+        data = lib.get_data(handle)
+        if str(lib.get_variable_name(data)) == name:
+            return handle, lib.get_object_for_blueprint(data, blueprint)
+    return None, None
+
+
+def add_component(blueprint, name, component_class):
+    """Adds a new component to the Blueprint, attached to its root (or reuses the one with that name)."""
+    handle, template = find_subobject(blueprint, name)
+    if template is not None:
+        return template
+    sds = unreal.get_engine_subsystem(unreal.SubobjectDataSubsystem)
+    root = sds.k2_gather_subobject_data_for_blueprint(blueprint)[0]  # the actor; attaches to its root
+    params = unreal.AddNewSubobjectParams(parent_handle=root, new_class=component_class, blueprint_context=blueprint)
+    handle, reason = sds.add_new_subobject(params)
+    if not unreal.SubobjectDataBlueprintFunctionLibrary.is_handle_valid(handle):
+        fail(f"Adding {name} failed: {reason}")
+    sds.rename_subobject(handle, unreal.Text(name))
+    template = unreal.SubobjectDataBlueprintFunctionLibrary.get_object(unreal.SubobjectDataBlueprintFunctionLibrary.get_data(handle))
+    info(f"Added component {name} [{getattr(component_class, '__name__', None) or component_class.get_name()}]")
+    return template
+
+
+def add_station_sign(blueprint, side):
+    """The name sign and the power outlet on a station's deck (side: 1, or -1 for the deck on -Y)."""
+    sign_x = sum(SIGN_LEGS_X) / len(SIGN_LEGS_X)
+    outlet_x = SIGN_LEGS_X[-1]
+    parts = [("NameSign", f"{MESH_DIR}/SM_OS_NameSign", (sign_x, SIGN_Y, SIGN_CENTRE_Z), unreal.Rotator(roll=0.0, pitch=0.0, yaw=90.0),
+              (SIGN_SCALE, SIGN_SCALE, SIGN_SCALE)),
+             ("PowerOutlet", OUTLET_MESH, (outlet_x, SIGN_Y, OUTLET_Z), unreal.Rotator(roll=0.0, pitch=90.0, yaw=0.0), (1.0, 1.0, 1.0))]
+    for index, x in enumerate(SIGN_LEGS_X):
+        parts.append((f"NameSignLeg{index}", SIGN_LEG_MESH, (x, SIGN_Y, DECK_TOP), unreal.Rotator(roll=0.0, pitch=0.0, yaw=0.0),
+                      (1.0, 1.0, SIGN_LEG_HEIGHT / 200.0)))
+    for name, mesh_path, (x, y, z), rotation, scale in parts:
+        mesh = unreal.load_asset(mesh_path)
+        if mesh is None:
+            fail(f"{mesh_path} missing")
+        part = add_component(blueprint, name, unreal.StaticMeshComponent)
+        part.modify()
+        part.set_editor_property("static_mesh", mesh)
+        part.set_editor_property("relative_location", unreal.Vector(side * x, side * y, z))
+        part.set_editor_property("relative_rotation", rotation)
+        part.set_editor_property("relative_scale3d", unreal.Vector(*scale))
+        part.set_collision_profile_name("BlockAll")
+    power = inherited_component(blueprint, "PowerConnection")
+    power.modify()
+    power.set_editor_property("relative_location", unreal.Vector(side * outlet_x, side * SIGN_Y, OUTLET_Z + OUTLET_WIRE))
+    power.set_editor_property("m_max_num_connection_links", OUTLET_LINKS)
+
+
+def add_attachment_point(blueprint, name, type_name, location, yaw, kit=None):
+    point = add_component(blueprint, name, unreal.FGAttachmentPointComponent)
+    point.modify()
+    point.set_editor_property("relative_location", unreal.Vector(*location))
+    point.set_editor_property("relative_rotation", unreal.Rotator(roll=0.0, pitch=0.0, yaw=yaw))
+    point.set_editor_property("m_type", must_load_class(ATTACH.format(type_name)))
+    point.set_editor_property("component_tags", [unreal.Name(KIT_TAG[kit])] if kit else [])
+    return point
+
+
+def remove_stale_components(blueprint, keep, prefixes):
+    """Deletes the Blueprint's own components whose names start with one of prefixes but aren't in keep (the content
+    folder persists between builds, so parts and points from an older layout would otherwise stay)."""
+    sds = unreal.get_engine_subsystem(unreal.SubobjectDataSubsystem)
+    lib = unreal.SubobjectDataBlueprintFunctionLibrary
+    handles = sds.k2_gather_subobject_data_for_blueprint(blueprint)
+    root = handles[0]
+    stale = []
+    for handle in handles[1:]:
+        name = str(lib.get_variable_name(lib.get_data(handle)))
+        if name.startswith(prefixes) and name not in keep:
+            stale.append((handle, name))
+    for handle, name in stale:
+        removed = sds.delete_subobject(root, handle, blueprint)
+        if removed < 1:
+            fail(f"could not remove the stale component {name}")
+        info(f"Removed stale component {name}")
+
+
+def make_subcategory():
+    blueprint, cls, cdo = get_or_create_blueprint(f"{ROOT}/Buildable", "SC_OpenStations", must_load_class(SC_TRAINS))
+    cdo.set_editor_property("m_display_name", "Open Stations")
+    trains_priority = unreal.get_default_object(must_load_class(SC_TRAINS)).get_editor_property("m_menu_priority")
+    cdo.set_editor_property("m_menu_priority", trains_priority + 0.5)
+    save(blueprint, "SC_OpenStations")
+    return cls
+
+
+def port_is_input(template, kind):
+    if kind == "Freight":
+        return template.get_editor_property("m_direction") == unreal.FactoryConnectionDirection.FCD_INPUT
+    return template.get_editor_property("m_pipe_connection_type") == unreal.PipeConnectionType.PCT_CONSUMER
+
+
+def set_port_is_input(template, kind, is_input):
+    if kind == "Freight":
+        template.set_editor_property("m_direction", unreal.FactoryConnectionDirection.FCD_INPUT if is_input
+                                     else unreal.FactoryConnectionDirection.FCD_OUTPUT)
+    else:
+        template.set_editor_property("m_pipe_connection_type", unreal.PipeConnectionType.PCT_CONSUMER if is_input
+                                     else unreal.PipeConnectionType.PCT_PRODUCER)
+
+
+def configure_cargo_ports(blueprint, piece, cargo):
+    """Moves and turns the four inherited ports for the port direction, and sets their directions for the I/O layout."""
+    kind, layout, direction = cargo
+    for index, name in enumerate(CARGO_PORTS[kind]):
+        template = inherited_component(blueprint, name)
+        template.modify()
+        placement = port_placement(direction, index)
+        if placement:
+            location, rotation = placement
+            template.set_editor_property("relative_location", unreal.Vector(*location))
+            template.set_editor_property("relative_rotation", unreal.Rotator(**rotation))
+        else:
+            location = template.get_editor_property("relative_location")
+            template.set_editor_property("relative_location", unreal.Vector(location.x, SIDE_PORT_Y, location.z))
+        set_port_is_input(template, kind, CARGO_LAYOUTS[layout][index])
+        if port_is_input(template, kind) != CARGO_LAYOUTS[layout][index]:
+            fail(f"Build_OS_{piece}.{name}: its direction did not change")
+    inputs = sum(CARGO_LAYOUTS[layout])
+    info(f"Build_OS_{piece}: ports {direction or 'Side'}, {inputs} in, {4 - inputs} out")
+
+
+def make_piece(piece, subcategory):
+    vanilla_build, vanilla_desc, vanilla_recipe, display, description, cargo, order = PIECES[piece]
+    directory = f"{ROOT}/Buildable/Base"
+
+    blueprint, build_class, cdo = get_or_create_blueprint(directory, f"Build_OS_{piece}", must_load_class(vanilla(vanilla_build)))
+    cdo.set_editor_property("m_display_name", display)
+    cdo.set_editor_property("m_description", description)
+    if cargo:
+        configure_cargo_ports(blueprint, piece, cargo)
+    side = DECK_SIDE.get(piece, 1.0)
+    if piece in ONE_SIDED:
+        # The vanilla mesh is a symmetric 34 m platform: hide it (kept: code may look it up) and show our deck.
+        for hidden in (CARGO_HIDE if piece in CARGO else ["FGColoredInstanceMeshProxy"]):
+            template = inherited_component(blueprint, hidden)
+            template.modify()
+            template.set_editor_property("hidden_in_game", True)
+            template.set_editor_property("visible", False)
+            if isinstance(template, unreal.PrimitiveComponent):
+                template.set_collision_enabled(unreal.CollisionEnabled.NO_COLLISION)
+        # The vanilla factory legs (feet under the 34 m building's sockets) render with the hidden instance proxy, so
+        # nobody sees them, but the look-at outline still drew them: U shapes along the chain when looking at a base
+        # (dev43: FactoryFoot_01/FactoryLeg outline proxies). No sockets, no legs.
+        legs = legs_components(blueprint)
+        for template in legs:
+            template.modify()
+            template.set_editor_property("m_leg_socket_names", [])
+        info(f"Build_OS_{piece}: {len(legs)} factory legs component(s) emptied")
+        if piece in CARGO:
+            skeleton = inherited_component(blueprint, "MainMesh_skl")
+            skeleton.modify()
+            skeleton.set_editor_property("relative_location", unreal.Vector(0.0, CARGO_SKELETON_SHIFT_Y, 0.0))
+            box = inherited_component(blueprint, CARGO_BOX[cargo[0]])
+            box.modify()
+            box.set_collision_profile_name("BlockAll")
+            box.set_collision_enabled(unreal.CollisionEnabled.QUERY_AND_PHYSICS)
+            info(f"Build_OS_{piece}: crane skeleton moved {CARGO_SKELETON_SHIFT_Y:+.0f} Y with the deck; container box blocks")
+        deck_mesh = unreal.load_asset(f"{MESH_DIR}/SM_OS_{DECK_SLICE[piece]}")
+        if deck_mesh is None:
+            fail(f"SM_OS_{DECK_SLICE[piece]} missing (the decks are made before the bases)")
+        deck = add_component(blueprint, "Deck", unreal.StaticMeshComponent)
+        deck.modify()
+        deck.set_editor_property("static_mesh", deck_mesh)
+        deck.set_collision_profile_name("BlockAll")
+        info(f"Build_OS_{piece}: deck SM_OS_{DECK_SLICE[piece]} on {'+' if side > 0 else '-'}Y")
+    if cargo and cargo[2] == "Up":
+        beam_mesh = unreal.load_asset(BEAM)
+        if beam_mesh is None:
+            fail(f"{BEAM} missing")
+        height = UP_HOUSING_TOP - UP_HOUSING_BOTTOM
+        for housing_name, x in UP_HOUSINGS:
+            housing = add_component(blueprint, housing_name, unreal.StaticMeshComponent)
+            housing.modify()
+            housing.set_editor_property("static_mesh", beam_mesh)
+            housing.set_editor_property("relative_location", unreal.Vector(x, UP_Y, UP_HOUSING_BOTTOM))
+            housing.set_editor_property("relative_scale3d", unreal.Vector(2.24, 2.24, height / 100.0))
+            housing.set_collision_profile_name("BlockAll")
+        info(f"Build_OS_{piece}: housings under the outer up ports")
+    if piece in CARGO:
+        power = inherited_component(blueprint, "FGPowerConnection")
+        power.modify()
+        power.set_editor_property("relative_location", unreal.Vector(*POWER_ON_DECK))
+    if piece in ("Station", "StationRight"):
+        for sign in ("Name", "Name_back"):
+            template = inherited_component(blueprint, sign)
+            template.modify()
+            template.set_editor_property("relative_scale3d", unreal.Vector(0.001, 0.001, 0.001))
+        for hidden in STATION_HIDE:
+            template = inherited_component(blueprint, hidden)
+            template.modify()
+            template.set_editor_property("hidden_in_game", True)
+            template.set_editor_property("visible", False)
+            if isinstance(template, unreal.PrimitiveComponent):
+                template.set_collision_enabled(unreal.CollisionEnabled.NO_COLLISION)
+        info(f"Build_OS_{piece}: station leftovers hidden")
+        add_station_sign(blueprint, side)
+        info(f"Build_OS_{piece}: name sign and power outlet on the deck")
+    # One gantry slot, on the deck side (Modular Stations never mounts on the track side: convert t5 offsets). None on bases
+    # with ports above: their lifts and pipes would run into the gantry, and its crane would swing over them.
+    if has_gantry_slot(piece):
+        slot_y, slot_z = BASE_GANTRY_SLOT[piece]
+        # The gantry faces like the base (mirrored base: turned around), as Modular Stations' gantries do; see SAME_WAY.
+        add_attachment_point(blueprint, "OS_GantrySlot", "BaseGantrySlot", (0.0, side * slot_y, slot_z), SAME_WAY if side > 0 else OPPOSITE_WAY)
+    unreal.BlueprintEditorLibrary.compile_blueprint(blueprint)
+    save(blueprint, f"Build_OS_{piece}")
+
+    vanilla_desc_cdo = unreal.get_default_object(must_load_class(vanilla(vanilla_desc)))
+    blueprint, desc_class, cdo = get_or_create_blueprint(directory, f"Desc_OS_{piece}", unreal.FGBuildingDescriptor)
+    cdo.set_editor_property("m_buildable_class", build_class)
+    # A layout-only class has a descriptor (name and icon for anything that looks one up by class) but no menu place.
+    cdo.set_editor_property("m_category", None if piece in LAYOUT_ONLY else must_load_class(BC_VEHICLES))
+    cdo.set_editor_property("m_sub_categories", [] if piece in LAYOUT_ONLY else [subcategory])
+    cdo.set_editor_property("m_menu_priority", float(order))
+    # Placeholder icons: the vanilla piece's own, until the mod's icons are made.
+    cdo.set_editor_property("m_small_icon", vanilla_desc_cdo.get_editor_property("m_small_icon"))
+    cdo.set_editor_property("m_persistent_big_icon", vanilla_desc_cdo.get_editor_property("m_persistent_big_icon"))
+    save(blueprint, f"Desc_OS_{piece}")
+
+    if piece in LAYOUT_ONLY:
+        # No recipe (dev27 made one; the content folder persists between builds, so remove it).
+        stale = f"{directory}/Recipe_OS_{piece}"
+        if unreal.EditorAssetLibrary.does_asset_exist(stale):
+            unreal.EditorAssetLibrary.delete_asset(stale)
+            info(f"{piece}: removed its old recipe")
+        return None, vanilla_desc_cdo
+    vanilla_recipe_cdo = unreal.get_default_object(must_load_class(vanilla(vanilla_recipe)))
+    ingredients = list(vanilla_recipe_cdo.get_editor_property("m_ingredients"))
+    if not ingredients:
+        fail(f"{vanilla_recipe} has no ingredients (placeholder asset?); refusing to make a free recipe")
+    blueprint, recipe_class, cdo = get_or_create_blueprint(directory, f"Recipe_OS_{piece}", unreal.FGRecipe)
+    cdo.set_editor_property("m_display_name", display)
+    cdo.set_editor_property("m_ingredients", [item_amount(i.get_editor_property("item_class"), i.get_editor_property("amount")) for i in ingredients])
+    cdo.set_editor_property("m_product", [item_amount(desc_class, 1)])
+    set_produced_in(cdo, BUILD_GUN)
+    save(blueprint, f"Recipe_OS_{piece}")
+    info(f"{piece}: cost copied from {vanilla_recipe} ({len(ingredients)} ingredients)")
+    return recipe_class, vanilla_desc_cdo
+
+
+def make_schematic(group, recipes, icon_source_desc):
+    display = SCHEMATICS[group][0] if group in SCHEMATICS else "Gantries and Gantry Pieces"
+    blueprint, cls, cdo = get_or_create_blueprint(f"{ROOT}/Schematics", f"Schematic_OS_{group}", unreal.FGSchematic)
+    cdo.set_editor_property("m_type", unreal.SchematicType.EST_CUSTOM)
+    cdo.set_editor_property("m_display_name", f"Open Stations: {display}")
+    cdo.set_editor_property("m_description", "Unlocked together with the matching vanilla train piece.")
+    cdo.set_editor_property("m_schematic_category", must_load_class(SCHEMATIC_CATEGORY))
+    cdo.set_editor_property("m_tech_tier", 0)
+    cdo.set_editor_property("m_cost", [])
+    cdo.set_editor_property("m_time_to_complete", 0.0)
+
+    unlock_class = must_load_class(UNLOCK_RECIPE)
+    existing = list(cdo.get_editor_property("m_unlocks") or [])
+    unlock = existing[0] if existing and existing[0].get_class() == unlock_class else unreal.new_object(unlock_class, outer=cdo, name=f"UnlockRecipe_OS_{group}")
+    unlock.modify()
+    unlock.set_editor_property("m_recipes", recipes)
+    cdo.set_editor_property("m_unlocks", [unlock])
+
+    big_icon = icon_source_desc.get_editor_property("m_persistent_big_icon")
+    brush = unreal.SlateBrush()
+    brush.set_editor_property("resource_object", big_icon)
+    cdo.set_editor_property("m_schematic_icon", brush)
+    cdo.set_editor_property("m_small_schematic_icon", icon_source_desc.get_editor_property("m_small_icon"))
+    save(blueprint, f"Schematic_OS_{group}")
+
+
+def clearance_box(centre, size):
+    """The placeholder body's box; AOSStationPiece copies mPieceClearanceBoxes into the game's clearance data."""
+    half = unreal.Vector(size[0] / 2, size[1] / 2, size[2] / 2)
+    c = unreal.Vector(*centre)
+    return unreal.Box(c - half, c + half)
+
+
+def make_station_piece(name, subcategory, order, icon_desc):
+    kind, display, description, cost, (centre, size), points = STATION_PIECES[name]
+    directory = f"{ROOT}/Buildable/Pieces"
+    blueprint, build_class, cdo = get_or_create_blueprint(directory, f"Build_OS_{name}", must_load_class(PIECE_CLASS))
+    cdo.set_editor_property("m_display_name", display)
+    cdo.set_editor_property("m_description", description)
+    cdo.set_editor_property("m_kind", getattr(unreal.OSPieceKind, kind))
+    cdo.set_editor_property("m_carries_crane", name in CRANE_GANTRIES)
+    # The C++ variant mesh stays empty; the visuals are kit components (whole vanilla meshes by reference).
+    cdo.set_editor_property("m_default_mesh", None)
+    visual = cdo.get_editor_property("m_visual_mesh")
+    visual.modify()
+    visual.set_editor_property("static_mesh", None)
+    part_names = kit_component_names(name)
+    light_names = light_component_names(name)
+    keep = set(part_names) | {p[0] for p in points} | {n for pair in light_names for n in pair} | {l[0] for l in ladders_for(name)}
+    remove_stale_components(blueprint, keep, ("Kit", "OS_", "Light"))
+    for part_name, (mesh_path, location, yaw, scale, kit, extra_tags) in zip(part_names, kit_for(name)):
+        part = add_component(blueprint, part_name, unreal.StaticMeshComponent)
+        part.modify()
+        mesh = unreal.load_asset(mesh_path)
+        if mesh is None:
+            fail(f"{mesh_path} missing")
+        part.set_editor_property("static_mesh", mesh)
+        part.set_editor_property("relative_location", unreal.Vector(*location))
+        part.set_editor_property("relative_rotation", unreal.Rotator(roll=0.0, pitch=0.0, yaw=yaw))
+        part.set_editor_property("relative_scale3d", unreal.Vector(*scale))
+        # The ladder segments are looks only (their ladder box is the climbable part).
+        part.set_collision_profile_name("NoCollision" if mesh_path == LADDER_MESH else "BlockAllExceptCamera")
+        part.set_editor_property("component_tags", [unreal.Name(t) for t in ([KIT_TAG[kit]] if kit else []) + extra_tags])
+        # The station-base set (S) shows until the piece knows its base (and in the build preview); the other set
+        # starts hidden. AOSStationPiece::ApplyKitSet switches them at runtime.
+        shown = kit not in ("C", "K")
+        part.set_editor_property("visible", shown)
+        if not shown:
+            part.set_collision_enabled(unreal.CollisionEnabled.NO_COLLISION)
+    for ladder_name, location, yaw, scale, kit in ladders_for(name):
+        ladder = add_component(blueprint, ladder_name, must_load_class(LADDER_CLASS))
+        ladder.modify()
+        ladder.set_editor_property("relative_location", unreal.Vector(*location))
+        ladder.set_editor_property("relative_rotation", unreal.Rotator(roll=0.0, pitch=0.0, yaw=yaw))
+        ladder.set_editor_property("relative_scale3d", unreal.Vector(*scale))
+        ladder.set_editor_property("component_tags", [unreal.Name(KIT_TAG[kit])])
+        # Same start as the kit parts: the station-base set's ladder works until the piece knows its base.
+        ladder.set_editor_property("visible", kit == "S")
+        if kit != "S":
+            ladder.set_collision_enabled(unreal.CollisionEnabled.NO_COLLISION)
+    fixture_mesh = unreal.load_asset(LIGHT_FIXTURE) if light_names else None
+    if light_names and fixture_mesh is None:
+        fail(f"{LIGHT_FIXTURE} missing")
+    for (fixture_name, spot_name), (location, kit) in zip(light_names, light_anchors(name)):
+        tags = [unreal.Name(t) for t in light_tags(kit)]
+        fixture = add_component(blueprint, fixture_name, unreal.StaticMeshComponent)
+        fixture.modify()
+        fixture.set_editor_property("static_mesh", fixture_mesh)
+        fixture.set_editor_property("relative_location", unreal.Vector(*location))
+        fixture.set_editor_property("relative_scale3d", unreal.Vector(*LIGHT_FIXTURE_SCALE))
+        fixture.set_collision_profile_name("NoCollision")
+        fixture.set_editor_property("component_tags", tags)
+        fixture.set_editor_property("visible", kit != "C")
+        spot = add_component(blueprint, spot_name, unreal.SpotLightComponent)
+        spot.modify()
+        spot.set_editor_property("relative_location", unreal.Vector(location[0], location[1], location[2] - LIGHT_FIXTURE_DEPTH - 2.0))
+        spot.set_editor_property("relative_rotation", unreal.Rotator(roll=0.0, pitch=-90.0, yaw=0.0))
+        spot.set_editor_property("intensity_units", unreal.LightUnits.CANDELAS)
+        for key, value in LIGHT_SETTINGS.items():
+            spot.set_editor_property(key, value)
+        spot.set_editor_property("light_color", unreal.Color(r=LIGHT_COLOR[0], g=LIGHT_COLOR[1], b=LIGHT_COLOR[2], a=255))
+        spot.set_editor_property("cast_shadows", False)
+        spot.set_editor_property("volumetric_scattering_intensity", 0.0)
+        spot.set_editor_property("component_tags", tags)
+        spot.set_editor_property("visible", False)  # off until the C++ turns it on
+    cdo.set_editor_property("m_piece_clearance_boxes", [clearance_box(centre, size)])
+    for component, type_name, location, yaw, kit in points:
+        add_attachment_point(blueprint, component, type_name, location, yaw, kit)
+    unreal.BlueprintEditorLibrary.compile_blueprint(blueprint)
+    save(blueprint, f"Build_OS_{name}")
+
+    blueprint, desc_class, dcdo = get_or_create_blueprint(directory, f"Desc_OS_{name}", unreal.FGBuildingDescriptor)
+    dcdo.set_editor_property("m_buildable_class", build_class)
+    dcdo.set_editor_property("m_category", must_load_class(BC_VEHICLES))
+    dcdo.set_editor_property("m_sub_categories", [subcategory])
+    dcdo.set_editor_property("m_menu_priority", 10.0 + order)
+    dcdo.set_editor_property("m_small_icon", icon_desc.get_editor_property("m_small_icon"))
+    dcdo.set_editor_property("m_persistent_big_icon", icon_desc.get_editor_property("m_persistent_big_icon"))
+    save(blueprint, f"Desc_OS_{name}")
+
+    blueprint, recipe_class, rcdo = get_or_create_blueprint(directory, f"Recipe_OS_{name}", unreal.FGRecipe)
+    rcdo.set_editor_property("m_display_name", display)
+    rcdo.set_editor_property("m_ingredients", [item_amount(must_load_class(path), amount) for path, amount in cost])
+    rcdo.set_editor_property("m_product", [item_amount(desc_class, 1)])
+    set_produced_in(rcdo, BUILD_GUN)
+    save(blueprint, f"Recipe_OS_{name}")
+    return recipe_class
+
+
+def main():
+    # Static meshes compile synchronously here: with async compilation an editor worker thread crashed (access
+    # violation in MeshUtilities) before the first placeholder was built in 2 of 5 runs (dev41, dev44), likely racing
+    # the delete/duplicate/rebuild of SM_OS_* meshes. The console setting outranks the project setting.
+    unreal.SystemLibrary.execute_console_command(None, "Editor.AsyncStaticMeshCompilation 0")
+    unreal.SystemLibrary.execute_console_command(None, "Editor.AsyncStaticMeshCompilationFinishAll")
+    async_meshes = unreal.SystemLibrary.get_console_variable_int_value("Editor.AsyncStaticMeshCompilation")
+    if async_meshes != 0:
+        fail(f"Editor.AsyncStaticMeshCompilation is still {async_meshes}")
+    info("Static mesh compilation: synchronous")
+    subcategory = make_subcategory()
+    for mesh_name in sorted(PLACEHOLDER_MESHES):
+        make_placeholder_mesh(mesh_name)
+    recipes = {}
+    icon_descs = {}
+    for piece in PIECES:
+        recipes[piece], icon_descs[piece] = make_piece(piece, subcategory)
+    for group, (_, pieces) in SCHEMATICS.items():
+        make_schematic(group, [recipes[p] for p in pieces], icon_descs[pieces[0]])
+    piece_recipes = [make_station_piece(name, subcategory, index, icon_descs["Station"]) for index, name in enumerate(STATION_PIECE_ORDER)]
+    make_schematic(PIECES_SCHEMATIC, piece_recipes, icon_descs["Station"])
+    info("CREATE ASSETS DONE")
+
+
+# verify_assets.py imports this file for its tables only; it sets this flag first so nothing is created.
+if not getattr(builtins, "OPENSTATIONS_IMPORT_ONLY", False):
+    main()

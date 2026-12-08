@@ -1,0 +1,42 @@
+#pragma once
+
+#include "CoreMinimal.h"
+
+class UStaticMesh;
+
+/**
+ * Cuts the piece visuals from the vanilla station meshes in the player's own game, so the mod ships no Coffee Stain
+ * geometry: the base decks, and the gantries, middle spans, beam ends and walkways (halves and sections of the vanilla
+ * station, freight and fluid platform gantries). The shipped SM_OS_* assets are plain boxes; at engine start their mesh
+ * data is replaced in place, so Blueprint templates, holograms and placed pieces all follow.
+ *
+ * Cooked meshes free their CPU vertex copy when the render thread creates the GPU buffers (bAllowCPUAccess is off on
+ * the vanilla station meshes). Right after UStaticMesh::Serialize the arrays still exist, so an after-hook copies them
+ * from second copies of the source meshes loaded under /Temp names, which are garbage afterwards.
+ *
+ * Collision on every machine: decks keep the vanilla mesh's own simple shapes, cut to the planes; the other pieces get
+ * our own boxes. Dedicated servers attach no render data to any mesh, so they do only that. If the capture fails, the
+ * placeholder box stays visible and the log says so (-OpenStationsSliceForceMissing forces that).
+ */
+namespace OpenStations::RuntimeSlice
+{
+	/** Installs the Serialize hook (not on servers) and schedules the rebuild for engine start (packaged game only). */
+	void Install();
+
+	/** The cargo loader's meshes (UOSCargoSlideComponent), cut like the pieces but visual only: no assets, no collision. */
+	enum class ELoaderMesh : uint8
+	{
+		FreightBox,      // the cargo bases' container box with a doorway on the track side (the box component's frame)
+		FluidBox,
+		Lid,             // the hidden crane's ribbed lid: 14.5 x 5 m, 31 cm thick, centred, its top up
+		Slat,            // a 72 cm strip of it, along +Y from the origin
+		Claw,            // one of the hidden crane's claws, hanging from the origin, its hook toward +Y
+		CarBody,         // the vanilla freight car without its side stakes (the car mesh's frame)
+		CarStakesRight,  // the four stakes on its +Y side; the origin is at their foot
+		CarStakesLeft,   // and on its -Y side
+		Count
+	};
+
+	/** Null where nothing renders, in the editor, and when the cut failed. */
+	UStaticMesh* GetLoaderMesh(ELoaderMesh Mesh);
+}

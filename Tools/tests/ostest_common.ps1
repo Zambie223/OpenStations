@@ -1,0 +1,67 @@
+# Shared by the GameCopy test launchers (dot-source it). Window handling for an off-screen, unattended game:
+# - Hide-GameWindows: moves EVERY top-level window of the game's processes off-screen without activating it. A modal
+#   dialog (e.g. "plugin failed to load") is its own top-level window; moving only the main window left one on the
+#   user's screen, where it could take keyboard focus.
+# - Find-GameDialog: returns "<title>: <text>" for a standard dialog box (window class #32770) of those processes, or $null.
+Add-Type @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class OSTestWin {
+  public delegate bool EnumProc(IntPtr hWnd, IntPtr lParam);
+  [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr lParam);
+  [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumProc cb, IntPtr lParam);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr hWnd, StringBuilder s, int max);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr hWnd, StringBuilder s, int max);
+  [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd, IntPtr after, int x, int y, int cx, int cy, uint flags);
+  const uint NOSIZE_NOZORDER_NOACTIVATE = 0x0001 | 0x0004 | 0x0010;
+
+  static string Text(IntPtr h) { var b = new StringBuilder(512); GetWindowText(h, b, 512); return b.ToString(); }
+  static string Cls(IntPtr h) { var b = new StringBuilder(256); GetClassName(h, b, 256); return b.ToString(); }
+
+  public static List<IntPtr> TopWindows(uint[] pids) {
+    var set = new HashSet<uint>(pids); var result = new List<IntPtr>();
+    EnumWindows((h, l) => { uint pid; GetWindowThreadProcessId(h, out pid); if (set.Contains(pid) && IsWindowVisible(h)) result.Add(h); return true; }, IntPtr.Zero);
+    return result;
+  }
+  public static int HideAll(uint[] pids) {
+    int n = 0;
+    foreach (var h in TopWindows(pids)) { SetWindowPos(h, IntPtr.Zero, -4000, 0, 0, 0, NOSIZE_NOZORDER_NOACTIVATE); n++; }
+    return n;
+  }
+  public static string FindDialog(uint[] pids) {
+    foreach (var h in TopWindows(pids)) {
+      if (Cls(h) != "#32770") continue;
+      var parts = new List<string>();
+      EnumChildWindows(h, (c, l) => { var t = Text(c); if (t.Length > 0) parts.Add(t); return true; }, IntPtr.Zero);
+      return Text(h) + ": " + string.Join(" | ", parts);
+    }
+    return null;
+  }
+}
+"@
+
+function Get-GamePids([string]$GameRoot) {
+  @(Get-Process -Name 'FactoryGameSteam-Win64-Shipping', 'FactoryGameSteam', 'CrashReportClient' -ErrorAction SilentlyContinue |
+    Where-Object { $_.Path -like "$GameRoot\*" } | ForEach-Object { [uint32]$_.Id })
+}
+function Hide-GameWindows([string]$GameRoot) { $p = Get-GamePids $GameRoot; if ($p.Count) { [void][OSTestWin]::HideAll([uint32[]]$p) } }
+function Find-GameDialog([string]$GameRoot) { $p = Get-GamePids $GameRoot; if ($p.Count) { [OSTestWin]::FindDialog([uint32[]]$p) } else { $null } }
+
+# Stops the game and waits until it has really exited (a 32-mod game took longer than a fixed 5 s in convert t6, so
+# the restore that checks Get-Game was skipped). Returns $true once nothing is left; says so loudly if it isn't.
+function Stop-GameAndWait([scriptblock]$GetGame, [int]$TimeoutSeconds = 90) {
+  & $GetGame | Stop-Process -Force -ErrorAction SilentlyContinue
+  $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+  while ((& $GetGame) -and (Get-Date) -lt $deadline) {
+    & $GetGame | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+  }
+  # Write-Host (not output): the caller discards the return value, and this must reach the run log (*> captures it).
+  if (& $GetGame) { Write-Host "!!! the game is STILL running after $TimeoutSeconds s; GameCopy is NOT restored: restore it by hand"; return $false }
+  Start-Sleep -Seconds 2  # file handles (mod DLLs, configs) released after the process is gone
+  return $true
+}

@@ -1,0 +1,7 @@
+<Project>
+  <!-- Keep build output out of the plugin folder tree (Alpakit packages the plugin directory). -->
+  <PropertyGroup>
+    <BaseOutputPath>$(MSBuildThisFileDirectory)../../Intermediate/OSAssetTool/bin/</BaseOutputPath>
+    <BaseIntermediateOutputPath>$(MSBuildThisFileDirectory)../../Intermediate/OSAssetTool/obj/</BaseIntermediateOutputPath>
+  </PropertyGroup>
+</Project>

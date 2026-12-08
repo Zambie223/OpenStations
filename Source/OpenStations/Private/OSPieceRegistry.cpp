@@ -1,0 +1,176 @@
+#include "OSPieceRegistry.h"
+
+#include "Configuration/Properties/ConfigPropertyBool.h"
+#include "Engine/GameInstance.h"
+#include "Engine/World.h"
+#include "OSStationPiece.h"
+#include "OpenStationsConfiguration.h"
+#include "OpenStationsDevCommands.h"
+#include "TimerManager.h"
+
+UOSPieceRegistry* UOSPieceRegistry::Get(const UWorld* World)
+{
+	return World ? World->GetSubsystem<UOSPieceRegistry>() : nullptr;
+}
+
+void UOSPieceRegistry::OnWorldBeginPlay(UWorld& InWorld)
+{
+	Super::OnWorldBeginPlay(InWorld);
+	OpenStations::Dev::OnClientWorldReady(&InWorld);  // dev builds: the client watch (empty otherwise)
+	if (InWorld.IsNetMode(NM_DedicatedServer))
+	{
+		return;
+	}
+	if (UConfigPropertyBool* Option = UOpenStationsModConfiguration::GetStationLightsProperty(InWorld.GetGameInstance()))
+	{
+		LightsOption = Option;
+		Option->OnPropertyValueChanged.AddUniqueDynamic(this, &UOSPieceRegistry::OnStationLightsOptionChanged);
+	}
+}
+
+void UOSPieceRegistry::Deinitialize()
+{
+	if (UConfigPropertyBool* Option = LightsOption.Get())
+	{
+		Option->OnPropertyValueChanged.RemoveDynamic(this, &UOSPieceRegistry::OnStationLightsOptionChanged);
+	}
+	LightsOption.Reset();
+	Super::Deinitialize();
+}
+
+void UOSPieceRegistry::OnStationLightsOptionChanged()
+{
+	for (const TWeakObjectPtr<AOSStationPiece>& Entry : Pieces)
+	{
+		if (AOSStationPiece* Piece = Entry.Get())
+		{
+			Piece->UpdateLights();
+		}
+	}
+}
+
+void UOSPieceRegistry::Register(AOSStationPiece* Piece)
+{
+	if (Piece)
+	{
+		Pieces.AddUnique(Piece);
+		RequestBeamEndRefresh();
+	}
+}
+
+void UOSPieceRegistry::Unregister(AOSStationPiece* Piece)
+{
+	Pieces.RemoveAll([Piece](const TWeakObjectPtr<AOSStationPiece>& Entry) { return !Entry.IsValid() || Entry.Get() == Piece; });
+	RequestBeamEndRefresh();
+}
+
+void UOSPieceRegistry::RequestBeamEndRefresh()
+{
+	UWorld* World = GetWorld();
+	if (bBeamEndRefreshPending || !World || World->bIsTearingDown)
+	{
+		return;
+	}
+	bBeamEndRefreshPending = true;
+	World->GetTimerManager().SetTimerForNextTick(FTimerDelegate::CreateUObject(this, &UOSPieceRegistry::RefreshBeamEnds));
+}
+
+void UOSPieceRegistry::RefreshBeamEnds()
+{
+	bBeamEndRefreshPending = false;
+	TArray<AOSStationPiece*> Gantries;
+	TArray<FVector> Tips;
+	for (const TWeakObjectPtr<AOSStationPiece>& Entry : Pieces)
+	{
+		AOSStationPiece* Piece = Entry.Get();
+		FVector Tip;
+		if (Piece && !Piece->IsActorBeingDestroyed() && Piece->GetBeamTip(Tip))
+		{
+			Gantries.Add(Piece);
+			Tips.Add(Tip);
+		}
+	}
+	TArray<FVector> Others;
+	for (int32 Index = 0; Index < Gantries.Num(); ++Index)
+	{
+		// Only the tips near this one matter; the list is short per gantry (pairs meet at one point).
+		Others.Reset();
+		for (int32 Other = 0; Other < Tips.Num(); ++Other)
+		{
+			if (Other != Index && FVector::DistSquared(Tips[Other], Tips[Index]) < 1000.0 * 1000.0)
+			{
+				Others.Add(Tips[Other]);
+			}
+		}
+		Gantries[Index]->UpdateBeamEnd(Others);
+	}
+}
+
+void UOSPieceRegistry::GetGantriesOn(const AActor* Base, TArray<AOSStationPiece*>& Out, const bool bIncludeUnlinked) const
+{
+	for (const TWeakObjectPtr<AOSStationPiece>& Entry : Pieces)
+	{
+		AOSStationPiece* Piece = Entry.Get();
+		if (!Piece || !Base || Piece->GetKind() != EOSPieceKind::Gantry)
+		{
+			continue;
+		}
+		const AFGBuildable* On = Piece->GetBase();
+		if (On == Base || (bIncludeUnlinked && !IsValid(On) && Piece->GetPendingTarget() == Base))
+		{
+			Out.Add(Piece);
+		}
+	}
+}
+
+bool UOSPieceRegistry::ClaimPairCheck(const AActor* Base)
+{
+	bool bAlready = false;
+	PairChecks.Add(FObjectKey(Base), &bAlready);
+	return !bAlready;
+}
+
+void UOSPieceRegistry::ReleasePairCheck(const AActor* Base)
+{
+	PairChecks.Remove(FObjectKey(Base));
+}
+
+void UOSPieceRegistry::GetChildrenOf(const AOSStationPiece* Gantry, TArray<AOSStationPiece*>& Out) const
+{
+	for (const TWeakObjectPtr<AOSStationPiece>& Entry : Pieces)
+	{
+		AOSStationPiece* Piece = Entry.Get();
+		if (Piece && Gantry && Piece->GetParentPiece() == Gantry)
+		{
+			Out.Add(Piece);
+		}
+	}
+}
+
+void UOSPieceRegistry::GetOrphans(TArray<AOSStationPiece*>& Out) const
+{
+	for (const TWeakObjectPtr<AOSStationPiece>& Entry : Pieces)
+	{
+		AOSStationPiece* Piece = Entry.Get();
+		if (!Piece || Piece->IsActorBeingDestroyed())
+		{
+			continue;
+		}
+		const bool bLinked = Piece->GetKind() == EOSPieceKind::Gantry ? IsValid(Piece->GetBase()) : IsValid(Piece->GetParentPiece());
+		if (!bLinked)
+		{
+			Out.Add(Piece);
+		}
+	}
+}
+
+void UOSPieceRegistry::GetAll(TArray<AOSStationPiece*>& Out) const
+{
+	for (const TWeakObjectPtr<AOSStationPiece>& Entry : Pieces)
+	{
+		if (AOSStationPiece* Piece = Entry.Get())
+		{
+			Out.Add(Piece);
+		}
+	}
+}

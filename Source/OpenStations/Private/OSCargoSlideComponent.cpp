@@ -1,0 +1,1079 @@
+#include "OSCargoSlideComponent.h"
+
+#include "OpenStationsLog.h"
+#include "OSRuntimeSlice.h"
+
+#include "Buildables/FGBuildableTrainPlatform.h"
+#include "Buildables/FGBuildableTrainPlatformCargo.h"
+#include "Components/InstancedStaticMeshComponent.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "Engine/SkeletalMesh.h"
+#include "Engine/StaticMesh.h"
+#include "Engine/World.h"
+#if OPENSTATIONS_DEV_COMMANDS
+#include "Animation/AnimInstance.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
+#endif
+#include "FGFreightWagon.h"
+#include "FGGameState.h"
+#include "GameFramework/PlayerController.h"
+
+TFunction<void(UOSCargoSlideComponent*, bool)> UOSCargoSlideComponent::DevOnSlideStart;
+
+namespace
+{
+	/** The base's container box component (kept visible on our freight bases: the up-port posts stand on it). */
+	const FName StationBoxName(TEXT("SM_DockingContainer_01"));
+	/** The fluid bases' tank box, in the same role. */
+	const FName StationTankName(TEXT("SM_DockingContainerLiquid_01"));
+	/** The base's own container or tank, as the vanilla crane carries it (hidden on our bases; this name on both kinds). */
+	const FName StationCargoName(TEXT("SM_Freight_Cargo"));
+	/** At most this long per bare slide; shorter cycles use a quarter of their length. */
+	constexpr double MaxSlideSeconds = 2.0;
+	/** Tick interval while no transfer runs (the status is replicated state, polled). */
+	constexpr float IdleTickInterval = 0.25f;
+	/** Margin inside the base's box at the end of a slide in. */
+	constexpr double FitMargin = 0.97;
+	/** Longest wait after a transfer for vanilla to set the car's container visibility (a safety margin, not measured). */
+	constexpr double MaxHandoverSeconds = 1.0;
+
+	// ---- The loader (base frame, cm). The layout was checked offline against the vanilla meshes: the container clears the
+	// car, the base's box and the deck all the way, freight and fluid. ----
+	/** One way; at most LoaderShare of the cycle (faster then). */
+	constexpr double LoaderSeconds = 8.4;
+	constexpr double LoaderShare = 0.4;
+	/** Built within this distance of the viewer; animated every frame within the second one (else at the idle interval). */
+	constexpr double LoaderBuildDistance = 30000.0;
+	constexpr double LoaderSmoothDistance = 15000.0;
+	/** How far the container goes; further in, the tank would touch the back of its box. */
+	constexpr double LoaderTravel = 700.0;
+	/** The car's side rails need 58. */
+	constexpr double LoaderLift = 64.0;
+	/** The arms, over the container's lifting points, so the claws come down on them: the freight container's top clamps
+	 * (X 518..591) and the tank's strap lugs (X 416..526). The hanging claws stay above the car's stakes (top Z 501). */
+	constexpr double LoaderArmXFreight = 555.0;
+	constexpr double LoaderArmXTank = 471.0;
+	constexpr double LoaderClawZ = 794.0;
+	constexpr double LoaderClawGap = 30.0;   // pivot to container side; the claw mesh reaches 28 in and 26 out
+	const FVector LoaderClawScale(1.1, 1.0, 1.3);
+	/** The most the arms move sideways for a car that stopped off the middle (room to the doorway's ends: 141 for freight). */
+	constexpr double LoaderMaxCarOffset = 140.0;
+	/** How far the container is pulled before the traverse: clear of the far-side stakes (their inner faces at 202, the
+	 * container's wall at 210 from the car's middle). */
+	constexpr double LoaderClearStakes = 60.0;
+	/** The shutter: slats hanging in front of the doorway (Z 303..876), raised behind the housing above it. */
+	constexpr int32 LoaderSlats = 8;
+	constexpr double LoaderSlatHeight = 72.0;
+	const FVector LoaderSlatScale(1.0, 1.45, 1.0);   // the mesh is one 50 cm plank; 72.5, to overlap a little
+	constexpr double LoaderSlatFirstZ = 302.0;
+	constexpr double LoaderSlatTopZ = 877.0;
+	constexpr double LoaderSlatY = 391.0;    // their back; the stowed claws come to 392
+	/** The foot of the car's stakes (car frame): they sink by shrinking to it, as there's no room to slide down. */
+	constexpr double LoaderStakeFootZ = 282.0;
+	const FName LoaderCarMeshName(TEXT("SK_Freight_Wagon"));
+	const TCHAR* const LoaderBeamPath = TEXT("/Game/FactoryGame/Buildable/Building/Pillars/Mesh/SM_Beam_01.SM_Beam_01");
+
+	FTransform LoaderSlatTransform(int32 Index, double Open)
+	{
+		// The strip's length is along X; its width (local Y) goes up and its ribbed top (local Z) faces the track.
+		static const FQuat Rotation = FRotationMatrix::MakeFromYZ(FVector::UpVector, FVector(0.0, -1.0, 0.0)).ToQuat();
+		const double Z = FMath::Min(LoaderSlatTopZ, LoaderSlatFirstZ + Index * LoaderSlatHeight + Open * (LoaderSlatTopZ - LoaderSlatFirstZ));
+		return FTransform(Rotation, FVector(0.0, LoaderSlatY, Z), LoaderSlatScale);
+	}
+
+	/** Stretches a beam mesh (length along Z) to fill a box, its length along the box's longest side. */
+	FTransform LoaderFitBeam(const UStaticMesh* Mesh, const FVector& Min, const FVector& Max)
+	{
+		const FVector Size = Max - Min;
+		const FVector Along = Size.X >= Size.Y && Size.X >= Size.Z ? FVector::XAxisVector : Size.Y >= Size.Z ? FVector::YAxisVector : FVector::ZAxisVector;
+		const FQuat Rotation = FQuat::FindBetweenNormals(FVector::ZAxisVector, Along);
+		const FBoxSphereBounds Bounds = Mesh->GetBounds();
+		const FVector Scale = Rotation.UnrotateVector(Size).GetAbs() / (Bounds.BoxExtent * 2.0).ComponentMax(FVector(1.0));
+		return FTransform(Rotation, (Min + Max) * 0.5 - Rotation.RotateVector(Scale * Bounds.Origin), Scale);
+	}
+
+	void LoaderSetUpPart(UStaticMeshComponent* Part)
+	{
+		Part->SetMobility(EComponentMobility::Movable);
+		Part->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		Part->SetGenerateOverlapEvents(false);
+		Part->SetCanEverAffectNavigation(false);
+	}
+
+	void LoaderSetHidden(USceneComponent* Part, bool bHidden)
+	{
+		if (Part && Part->bHiddenInGame != bHidden)
+		{
+			Part->SetHiddenInGame(bHidden);
+		}
+	}
+
+	void LoaderApplyPaint(UPrimitiveComponent* Part, const TArray<float>& Paint)
+	{
+		for (int32 Index = 0; Part && Index < Paint.Num(); ++Index)
+		{
+			Part->SetCustomPrimitiveDataFloat(Index, Paint[Index]);
+		}
+	}
+
+	/** A stand-in lit like the original (vanilla's container casts no shadow: one that did would visibly pop in). */
+	void LoaderCopyLighting(const UPrimitiveComponent* From, UPrimitiveComponent* To)
+	{
+		To->SetCastShadow(From->CastShadow);
+		To->SetAffectDynamicIndirectLighting(From->bAffectDynamicIndirectLighting);
+		To->SetAffectDistanceFieldLighting(From->bAffectDistanceFieldLighting);
+	}
+
+	/** AFGBuildableTrainPlatformCargo keeps these protected (EditDefaultsOnly or Replicated); read by reflection. */
+	float ReadFloat(const UObject* Object, const TCHAR* Name)
+	{
+		const FFloatProperty* Property = FindFProperty<FFloatProperty>(AFGBuildableTrainPlatformCargo::StaticClass(), Name);
+		return Property ? Property->GetPropertyValue_InContainer(Object) : -1.0f;
+	}
+
+	bool ReadBool(const UObject* Object, const TCHAR* Name, bool bFallback)
+	{
+		const FBoolProperty* Property = FindFProperty<FBoolProperty>(AFGBuildableTrainPlatformCargo::StaticClass(), Name);
+		return Property ? Property->GetPropertyValue_InContainer(Object) : bFallback;
+	}
+
+	UStaticMeshComponent* FindCargoMesh(const AFGFreightWagon* Wagon)
+	{
+		if (!Wagon)
+		{
+			return nullptr;
+		}
+		TInlineComponentArray<UStaticMeshComponent*> Meshes(Wagon);
+		for (UStaticMeshComponent* Mesh : Meshes)
+		{
+			if (Mesh && Mesh->GetFName() == AFGFreightWagon::CargoMeshComponentName)
+			{
+				return Mesh;
+			}
+		}
+		return nullptr;
+	}
+
+	/** World centre of a mesh component's mesh bounds (not the component's own, which may be stale while hidden). */
+	FVector MeshCentre(const UStaticMeshComponent* Component)
+	{
+		const UStaticMesh* Mesh = Component->GetStaticMesh();
+		return Component->GetComponentTransform().TransformPosition(Mesh ? Mesh->GetBounds().Origin : FVector::ZeroVector);
+	}
+
+	double Ease(double Alpha)
+	{
+		Alpha = FMath::Clamp(Alpha, 0.0, 1.0);
+		return Alpha * Alpha * (3.0 - 2.0 * Alpha);
+	}
+
+#if OPENSTATIONS_DEV_COMMANDS
+	const TCHAR* StatusName(uint8 Status)
+	{
+		return Status == static_cast<uint8>(ETrainPlatformDockingStatus::ETPDS_Loading) ? TEXT("loading") : TEXT("unloading");
+	}
+
+	constexpr int32 CraneLogMaxDockings = 3;
+	constexpr double CraneLogStep = 0.5;
+	const FName CraneLogBones[] = { TEXT("clawRail"), TEXT("clawRailTransform"), TEXT("clawBase"), TEXT("cargo"), TEXT("container") };
+#endif
+}
+
+void UOSCargoSlideComponent::DevCraneLog(float DeltaTime)
+{
+#if OPENSTATIONS_DEV_COMMANDS
+	static const bool bWanted = FParse::Param(FCommandLine::Get(), TEXT("OpenStationsCraneLog"));
+	const AFGBuildableTrainPlatformCargo* Base = Cast<AFGBuildableTrainPlatformCargo>(GetOwner());
+	if (!bWanted || !Base || CraneLogDockings > CraneLogMaxDockings)
+	{
+		return;
+	}
+	USkeletalMeshComponent* Crane = nullptr;
+	for (USkeletalMeshComponent* Mesh : TInlineComponentArray<USkeletalMeshComponent*>(Base))
+	{
+		if (Mesh && Mesh->GetFName() == TEXT("MainMesh_skl"))
+		{
+			Crane = Mesh;
+			break;
+		}
+	}
+	if (!Crane)
+	{
+		return;
+	}
+	if (!bCraneLogArmed)
+	{
+		// Hidden, it would only tick its pose when rendered: keep it animating so the bones move as vanilla's do.
+		bCraneLogArmed = true;
+		Crane->VisibilityBasedAnimTickOption = EVisibilityBasedAnimTickOption::AlwaysTickPoseAndRefreshBones;
+		FString Bones;
+		for (int32 Index = 0; Index < Crane->GetNumBones(); ++Index)
+		{
+			Bones += (Index ? TEXT(" ") : TEXT("")) + Crane->GetBoneName(Index).ToString();
+		}
+		UE_LOG(LogOpenStations, Log, TEXT("[Dev] CRANE %s: skeleton at %s rot %s, anim %s, %d bones: %s"), *GetNameSafe(Base),
+			*Crane->GetRelativeLocation().ToCompactString(), *Crane->GetRelativeRotation().ToCompactString(),
+			*GetNameSafe(Crane->GetAnimInstance() ? Crane->GetAnimInstance()->GetClass() : nullptr), Crane->GetNumBones(), *Bones);
+	}
+	const bool bDocked = Base->GetDockedActor() != nullptr;
+	if (bDocked != bCraneLogDocked)
+	{
+		bCraneLogDocked = bDocked;
+		if (bDocked)
+		{
+			++CraneLogDockings;
+			CraneLogClock = 0.0;
+			CraneLogNext = 0.0;
+		}
+		if (CraneLogDockings > CraneLogMaxDockings)
+		{
+			return;
+		}
+		UE_LOG(LogOpenStations, Log, TEXT("[Dev] CRANE %s: %s (docking %d)"), *GetNameSafe(Base), bDocked ? TEXT("docked") : TEXT("undocked"),
+			CraneLogDockings);
+	}
+	// From docking until 30 s after it ends (vanilla's sequences run 26.6 s and may outlast the transfer).
+	CraneLogClock += DeltaTime;
+	if (bDocked)
+	{
+		CraneLogUntil = CraneLogClock + 30.0;
+	}
+	if (CraneLogDockings == 0 || CraneLogClock > CraneLogUntil || CraneLogClock < CraneLogNext)
+	{
+		return;
+	}
+	CraneLogNext = CraneLogClock + CraneLogStep;
+	FString Line;
+	for (const FName& Bone : CraneLogBones)
+	{
+		if (Crane->GetBoneIndex(Bone) == INDEX_NONE)
+		{
+			Line += FString::Printf(TEXT(" | %s missing"), *Bone.ToString());
+			continue;
+		}
+		const FVector At = Crane->GetBoneLocation(Bone, EBoneSpaces::ComponentSpace);
+		const FRotator Turn = Crane->GetBoneQuaternion(Bone, EBoneSpaces::ComponentSpace).Rotator();
+		Line += FString::Printf(TEXT(" | %s %.0f %.0f %.0f r%.0f %.0f %.0f"), *Bone.ToString(), At.X, At.Y, At.Z, Turn.Pitch, Turn.Yaw, Turn.Roll);
+	}
+	UE_LOG(LogOpenStations, Log, TEXT("[Dev] CRANE %s d%d t=%.1f status %d%s"), *GetNameSafe(Base), CraneLogDockings, CraneLogClock,
+		static_cast<int32>(Base->GetDockingStatus()), *Line);
+#endif
+}
+
+UOSCargoSlideComponent::UOSCargoSlideComponent()
+{
+	PrimaryComponentTick.bCanEverTick = true;
+	PrimaryComponentTick.bStartWithTickEnabled = true;
+	PrimaryComponentTick.TickInterval = IdleTickInterval;
+	bAutoActivate = true;
+}
+
+void UOSCargoSlideComponent::AddTo(AFGBuildableTrainPlatformCargo* Base)
+{
+	if (!Base || Base->IsNetMode(NM_DedicatedServer) || Base->FindComponentByClass<UOSCargoSlideComponent>())
+	{
+		return;
+	}
+	UStaticMeshComponent* Station = nullptr;
+	UStaticMeshComponent* OwnCargo = nullptr;
+	TInlineComponentArray<UStaticMeshComponent*> Meshes(Base);
+	for (UStaticMeshComponent* Mesh : Meshes)
+	{
+		if (!Mesh || !Mesh->GetStaticMesh())
+		{
+			continue;
+		}
+		if (Mesh->GetFName() == StationBoxName || Mesh->GetFName() == StationTankName)
+		{
+			Station = Mesh;
+		}
+		else if (Mesh->GetFName() == StationCargoName)
+		{
+			OwnCargo = Mesh;
+		}
+	}
+	if (!Station)
+	{
+#if OPENSTATIONS_DEV_COMMANDS
+		UE_LOG(LogOpenStations, Warning, TEXT("[Dev] SLIDE %s: no container box component, no slide"), *GetNameSafe(Base));
+#endif
+		return;
+	}
+	UOSCargoSlideComponent* Slide = NewObject<UOSCargoSlideComponent>(Base, TEXT("OSCargoSlide"), RF_Transient);
+	Slide->StationBox = Station;
+	Slide->StationCargo = OwnCargo;
+	Slide->RegisterComponent();
+}
+
+void UOSCargoSlideComponent::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
+{
+	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
+	DevCraneLog(DeltaTime);
+	const AFGBuildableTrainPlatformCargo* Base = Cast<AFGBuildableTrainPlatformCargo>(GetOwner());
+	if (!Base || !StationBox.IsValid())
+	{
+		if (bCycling)
+		{
+			StopCycle(TEXT("no box"));   // never leave a car or its container hidden
+		}
+		return;
+	}
+	if (bCraneMode && !IsCycling())
+	{
+		return;   // the crane moves the containers (OSCraneDrive switches only between cycles)
+	}
+	const ETrainPlatformDockingStatus Status = Base->GetDockingStatus();
+	AFGFreightWagon* Wagon = Cast<AFGFreightWagon>(Base->GetDockedActor());
+	const bool bTransfer = Wagon && (Status == ETrainPlatformDockingStatus::ETPDS_Loading || Status == ETrainPlatformDockingStatus::ETPDS_Unloading);
+	if (!bTransfer)
+	{
+		if (bCycling && !bHandover)
+		{
+			if (!bOutDecided || Elapsed < Duration - EndSlack())
+			{
+				bOutDecided = false;   // it didn't get to what was decided: nothing to compare at the end
+				++DevStats.CutShort;
+				StopCycle(TEXT("transfer cut short"));
+				return;
+			}
+			bHandover = true;
+			HandoverElapsed = 0.0;
+		}
+		if (bHandover)
+		{
+			// In case vanilla sets the car's container visibility after the status changes: until its flag matches,
+			// keep our box on the car (slid out) or away (not), so the swap happens in one frame with no gap.
+			HandoverElapsed += DeltaTime;
+			const UStaticMeshComponent* Cargo = HiddenCargo.Get();
+			if (!Cargo || Cargo->GetVisibleFlag() == bSlideOut)
+			{
+				StopCycle(TEXT("transfer over"));
+			}
+			else if (HandoverElapsed >= MaxHandoverSeconds)
+			{
+				StopCycle(TEXT("transfer over, vanilla never matched"));
+			}
+			else if (bSlideOut)
+			{
+				Animate(0.0);
+			}
+			else
+			{
+				HideAll();
+			}
+		}
+		else if (bRetreat)
+		{
+			StepRetreat(DeltaTime);
+		}
+		else
+		{
+			EnsureLoader();
+			CopyPaint();
+		}
+		return;
+	}
+	bool bStarted = false;
+	if (!bCycling || bHandover || Wagon != CycleWagon.Get() || static_cast<uint8>(Status) != CycleStatus)
+	{
+		if (bCycling)
+		{
+			StopCycle(TEXT("next transfer"));
+		}
+		StartCycle(Wagon, static_cast<uint8>(Status));
+		bStarted = true;
+	}
+	else if (Elapsed >= Duration + FMath::Min(MaxSlideSeconds, Duration / 4.0))
+	{
+		// Still the same status well past one cycle: the platform runs another one.
+		StopCycle(TEXT("another cycle"));
+		StartCycle(Wagon, static_cast<uint8>(Status));
+		bStarted = true;
+	}
+	if (!bCycling)
+	{
+		return;
+	}
+	const float Interval = IsViewerWithin(LoaderSmoothDistance) ? 0.0f : IdleTickInterval;
+	if (PrimaryComponentTick.TickInterval != Interval)
+	{
+		SetComponentTickInterval(Interval);
+	}
+	// Every time, not just when the loader moves: on a client, the car may still be settling into place.
+	PlaceCarCopy(Pose.Stakes);
+	// The transfer pauses without power (vanilla keeps the remaining time); so does the slide. A cycle that just
+	// started counts from now (DeltaTime still holds the idle interval before it).
+	const AFGGameState* GameState = GetWorld() ? GetWorld()->GetGameState<AFGGameState>() : nullptr;
+	if (!bStarted && (Base->HasPower() || (GameState && GameState->GetCheatNoPower())))
+	{
+		Elapsed += DeltaTime;
+	}
+
+	if (bSlideIn && Elapsed < SlideTime)
+	{
+		Animate(Elapsed / SlideTime);
+		return;
+	}
+	if (Elapsed < Duration - SlideTime)
+	{
+		HideAll();
+		return;
+	}
+	if (!bOutDecided)
+	{
+		bOutDecided = true;
+		// The car leaves with a container unless a full unload emptied it: loading keeps or adds cargo (if any moves).
+		const bool bLoadMode = Base->GetIsInLoadMode();
+		bSlideOut = bLoadMode ? (bSlideIn || ReadBool(Base, TEXT("mCanLoadAny"), true)) : (bSlideIn && !Base->IsFullUnload());
+		// A new container comes from the base: the car's own only turns into the right kind when vanilla shows it
+		// (mTimeToSwapLoadVisibility, 20 s into the 27; the loader starts at 18.6). The flags are set when the transfer starts.
+		bSlideOut = bSlideOut && PrepareBox(!bSlideIn);
+		if (bSlideOut)
+		{
+			++DevStats.SlidesOut;
+			if (DevOnSlideStart)
+			{
+				DevOnSlideStart(this, true);
+			}
+		}
+#if OPENSTATIONS_DEV_COMMANDS
+		UE_LOG(LogOpenStations, Log, TEXT("[Dev] SLIDE %s: out %s at %.1f s (full unload %d, can load any %d)"), *GetNameSafe(Base),
+			bSlideOut ? TEXT("starts") : TEXT("skipped"), Elapsed, Base->IsFullUnload() ? 1 : 0, ReadBool(Base, TEXT("mCanLoadAny"), true) ? 1 : 0);
+#endif
+	}
+	if (bSlideOut)
+	{
+		Animate(1.0 - (Elapsed - (Duration - SlideTime)) / SlideTime);
+	}
+	else
+	{
+		HideAll();
+	}
+}
+
+void UOSCargoSlideComponent::StartCycle(AFGFreightWagon* Wagon, uint8 Status)
+{
+	const AFGBuildableTrainPlatformCargo* Base = Cast<AFGBuildableTrainPlatformCargo>(GetOwner());
+	UStaticMeshComponent* Cargo = FindCargoMesh(Wagon);
+	if (!Base || !Cargo)
+	{
+		return;
+	}
+	const bool bLoading = Status == static_cast<uint8>(ETrainPlatformDockingStatus::ETPDS_Loading);
+	Duration = ReadFloat(Base, bLoading ? TEXT("mTimeToCompleteLoad") : TEXT("mTimeToCompleteUnload"));
+	if (Duration <= 0.0)
+	{
+		return;  // nothing to time the slide by
+	}
+	bCycling = true;
+	CycleWagon = Wagon;
+	CycleStatus = Status;
+	Elapsed = 0.0;
+	HandoverElapsed = 0.0;
+	bRetreat = false;
+	EnsureLoader();
+	CopyPaint();
+	SlideTime = HasLoader() ? FMath::Min(LoaderSeconds, Duration * LoaderShare) : FMath::Min(MaxSlideSeconds, Duration / 4.0);
+	PrepareCarCopy(Wagon);
+	bOutDecided = false;
+	bSlideOut = false;
+	++DevStats.Cycles;
+	// Vanilla's flag (Visible). IsVisible() would also read our bHiddenInGame and say false for a whole cycle.
+	const bool bCargoVisible = Cargo->GetVisibleFlag();
+	// A back-to-back cycle keeps the state from the first one. Animate and HideAll hide it.
+	if (HiddenCargo.Get() != Cargo)
+	{
+		HiddenCargo = Cargo;
+		bCarOffsetClampLogged = false;
+		bCargoHiddenBefore = Cargo->bHiddenInGame;
+	}
+	// The car arrived with a container unless this is a full load (vanilla: a whole container goes onto an empty car).
+	const bool bLoadMode = Base->GetIsInLoadMode();
+	bSlideIn = (bLoadMode ? !Base->IsFullLoad() : ReadBool(Base, TEXT("mCanUnloadAny"), true)) && PrepareBox(false);
+	if (bSlideIn)
+	{
+		++DevStats.SlidesIn;
+		Animate(0.0);
+		if (DevOnSlideStart)
+		{
+			DevOnSlideStart(this, false);
+		}
+	}
+	else
+	{
+		HideAll();
+	}
+	SetComponentTickInterval(0.0f);
+#if OPENSTATIONS_DEV_COMMANDS
+	UE_LOG(LogOpenStations, Log, TEXT("[Dev] SLIDE %s: %s cycle %.1f s (slides %.1f s), car %s container %s, in %s (load mode %d, full load %d), fit %.3f"),
+		*GetNameSafe(Base), StatusName(Status), Duration, SlideTime, *GetNameSafe(Wagon), bCargoVisible ? TEXT("shown") : TEXT("hidden"),
+		bSlideIn ? TEXT("starts") : TEXT("skipped"), bLoadMode ? 1 : 0, Base->IsFullLoad() ? 1 : 0, FitScale);
+#else
+	(void)bCargoVisible;
+#endif
+}
+
+void UOSCargoSlideComponent::StopCycle(const TCHAR* Why)
+{
+	bCycling = false;
+	bHandover = false;
+	HideBox();
+	UStaticMeshComponent* Cargo = HiddenCargo.Get();
+	const bool bVanillaShows = Cargo && Cargo->GetVisibleFlag();
+	// Only a cycle that got as far as the slide out can be compared: one cut short says nothing about the prediction.
+	if (bOutDecided && bVanillaShows != bSlideOut)
+	{
+		++DevStats.EndMismatches;
+	}
+	if (Cargo)
+	{
+		Cargo->SetHiddenInGame(bCargoHiddenBefore);
+	}
+	HiddenCargo.Reset();
+	HideCarCopy();
+	// Cut short with the loader out: it folds up by itself instead of vanishing.
+	bRetreat = HasLoader() && !Pose.IsHome();
+	SetComponentTickInterval(bRetreat ? 0.0f : IdleTickInterval);
+#if OPENSTATIONS_DEV_COMMANDS
+	UE_LOG(LogOpenStations, Log, TEXT("[Dev] SLIDE %s: %s after %.1f of %.1f s (+%.2f s handover), car container now %s (slid out %d)"),
+		*GetNameSafe(GetOwner()), Why, Elapsed, Duration, HandoverElapsed, bVanillaShows ? TEXT("shown") : TEXT("hidden"), bSlideOut ? 1 : 0);
+#else
+	(void)Why;
+#endif
+}
+
+bool UOSCargoSlideComponent::PrepareBox(bool bNew)
+{
+	UStaticMeshComponent* Cargo = HiddenCargo.Get();
+	const UStaticMeshComponent* Station = StationBox.Get();
+	const UStaticMeshComponent* Look = bNew && StationCargo.IsValid() ? StationCargo.Get() : Cargo;
+	UStaticMesh* Mesh = Look ? Look->GetStaticMesh() : nullptr;
+	if (!Cargo || !Station || !Mesh)
+	{
+		return false;
+	}
+	if (!Box)
+	{
+		AActor* Owner = GetOwner();
+		Box = NewObject<UStaticMeshComponent>(Owner, TEXT("OSCargoSlideBox"), RF_Transient);
+		Box->SetMobility(EComponentMobility::Movable);
+		Box->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		Box->SetGenerateOverlapEvents(false);
+		Box->SetCanEverAffectNavigation(false);
+		Box->SetHiddenInGame(true);
+		// Not attached: placed in world space every frame of a slide.
+		Box->RegisterComponent();
+	}
+	LoaderCopyLighting(Cargo, Box);
+	Box->SetStaticMesh(Mesh);
+	for (int32 Index = 0; Index < Look->GetNumMaterials(); ++Index)
+	{
+		Box->SetMaterial(Index, Look->GetMaterial(Index));
+	}
+	// The car's paint lives in its meshes' custom primitive data (AFGVehicle::ApplyMeshPrimitiveData).
+	const TArray<float>& Paint = Cargo->GetCustomPrimitiveData().Data;
+	for (int32 Index = 0; Index < Paint.Num(); ++Index)
+	{
+		Box->SetCustomPrimitiveDataFloat(Index, Paint[Index]);
+	}
+	const FVector Across = GetOwner()->GetActorRightVector();
+	const FVector CargoExtent = Mesh->GetBounds().BoxExtent * Cargo->GetComponentScale().GetAbs();
+	CargoHalfWidth = FMath::Abs(Across | Cargo->GetForwardVector()) * CargoExtent.X + FMath::Abs(Across | Cargo->GetRightVector()) * CargoExtent.Y
+		+ FMath::Abs(Across | Cargo->GetUpVector()) * CargoExtent.Z;
+	// Fit inside the base's box (the bare slide): the moving box's half sizes along the base box's axes, against that box's.
+	const FTransform CargoFrame = Cargo->GetComponentTransform();
+	const FTransform StationFrame = Station->GetComponentTransform();
+	const FVector CargoHalf = Mesh->GetBounds().BoxExtent * CargoFrame.GetScale3D().GetAbs();
+	const FVector StationHalf = Station->GetStaticMesh()->GetBounds().BoxExtent * StationFrame.GetScale3D().GetAbs();
+	FitScale = FitMargin;
+	for (int32 Axis = 0; Axis < 3; ++Axis)
+	{
+		const FVector Along = StationFrame.GetUnitAxis(static_cast<EAxis::Type>(EAxis::X + Axis));
+		const double Half = FMath::Abs(Along | CargoFrame.GetUnitAxis(EAxis::X)) * CargoHalf.X
+			+ FMath::Abs(Along | CargoFrame.GetUnitAxis(EAxis::Y)) * CargoHalf.Y
+			+ FMath::Abs(Along | CargoFrame.GetUnitAxis(EAxis::Z)) * CargoHalf.Z;
+		if (Half > KINDA_SMALL_NUMBER)
+		{
+			FitScale = FMath::Min(FitScale, FitMargin * StationHalf[Axis] / Half);
+		}
+	}
+	return true;
+}
+
+void UOSCargoSlideComponent::PlaceBox(double Alpha)
+{
+	const UStaticMeshComponent* Cargo = HiddenCargo.Get();
+	const UStaticMeshComponent* Station = StationBox.Get();
+	const UStaticMesh* Mesh = Box ? Box->GetStaticMesh() : nullptr;
+	if (!Cargo || !Station || !Mesh)
+	{
+		HideBox();
+		return;
+	}
+	const FTransform CargoFrame = Cargo->GetComponentTransform();
+	const FVector Scale = CargoFrame.GetScale3D() * FMath::Lerp(1.0, FitScale, Alpha);
+	const FVector Centre = FMath::Lerp(MeshCentre(Cargo), MeshCentre(Station), Alpha);
+	const FQuat Rotation = CargoFrame.GetRotation();
+	Box->SetWorldTransform(FTransform(Rotation, Centre - Rotation.RotateVector(Scale * Mesh->GetBounds().Origin), Scale));
+	if (Box->bHiddenInGame)
+	{
+		Box->SetHiddenInGame(false);
+	}
+}
+
+void UOSCargoSlideComponent::HideBox()
+{
+	if (Box && !Box->bHiddenInGame)
+	{
+		Box->SetHiddenInGame(true);
+	}
+}
+
+bool UOSCargoSlideComponent::GetCarCargoCentre(const AFGFreightWagon* Wagon, FVector& OutCentre)
+{
+	const UStaticMeshComponent* Cargo = FindCargoMesh(Wagon);
+	if (!Cargo)
+	{
+		return false;
+	}
+	OutCentre = MeshCentre(Cargo);
+	return true;
+}
+
+void UOSCargoSlideComponent::SetCraneMode(bool bOn)
+{
+	if (bCraneMode == bOn)
+	{
+		return;
+	}
+	bCraneMode = bOn;
+	UStaticMeshComponent* Station = StationBox.Get();
+	if (bOn)
+	{
+		HideAll();
+		for (UPrimitiveComponent* Part : LoaderParts)
+		{
+			LoaderSetHidden(Part, true);
+		}
+		LoaderSetHidden(Station, false);
+	}
+	else if (HasLoader())
+	{
+		// As built: the doorway box, shutter and room shown, the arms stowed inside.
+		for (UPrimitiveComponent* Part : LoaderParts)
+		{
+			UStaticMeshComponent* Mesh = Cast<UStaticMeshComponent>(Part);
+			LoaderSetHidden(Part, Mesh && InsideParts.Contains(Mesh));
+		}
+		LoaderSetHidden(Station, true);
+		bInsideShown = false;
+		ApplyPose(FLoaderPose());
+	}
+}
+
+void UOSCargoSlideComponent::HideAll()
+{
+	HideBox();
+	LoaderSetHidden(HiddenCargo.Get(), true);
+	if (HasLoader() && (Pose.Pull > 0.0 || Pose.Shift > 0.0 || Pose.Grip > 0.0 || !Pose.IsHome()))
+	{
+		ApplyPose(FLoaderPose());
+	}
+}
+
+UOSCargoSlideComponent::FLoaderPose UOSCargoSlideComponent::PoseAt(double Seconds)
+{
+	const auto Ramp = [Seconds](double From, double To) { return Ease((Seconds - From) / (To - From)); };
+	FLoaderPose Out;
+	// The pull stops after the first LoaderClearStakes for the traverse: the car's far-side stakes stand against the
+	// container's far wall (8 cm) and higher than the lift, so it moves sideways only once clear of them. The arms hold the
+	// container all the way, so they pull back as far as it has come.
+	constexpr double Clear = LoaderClearStakes / LoaderTravel;
+	Out.Open = Ramp(0.2, 1.4) - Ramp(7.1, 8.2);
+	Out.Stakes = Ramp(1.2, 2.8) - Ramp(7.0, 8.2);
+	Out.Grip = Ramp(3.1, 3.7);
+	Out.Lift = Ramp(3.9, 4.5);
+	Out.Pull = Clear * Ramp(4.5, 4.9) + (1.0 - Clear) * Ramp(5.6, 7.0);
+	Out.Shift = Ramp(4.9, 5.6);
+	Out.Extend = Ramp(1.0, 3.0) - Out.Pull;
+	return Out;
+}
+
+bool UOSCargoSlideComponent::IsViewerWithin(double Distance) const
+{
+	const UWorld* World = GetWorld();
+	const APlayerController* Player = World ? World->GetFirstPlayerController() : nullptr;
+	if (!Player || !GetOwner())
+	{
+		return false;
+	}
+	FVector Location;
+	FRotator Rotation;
+	Player->GetPlayerViewPoint(Location, Rotation);
+	return FVector::DistSquared(Location, GetOwner()->GetActorLocation()) <= FMath::Square(Distance);
+}
+
+UStaticMeshComponent* UOSCargoSlideComponent::AddPart(UStaticMesh* Mesh, const FTransform& Relative, bool bInside)
+{
+	AActor* Owner = GetOwner();
+	UStaticMeshComponent* Part = NewObject<UStaticMeshComponent>(Owner, NAME_None, RF_Transient);
+	LoaderSetUpPart(Part);
+	Part->SetStaticMesh(Mesh);
+	Part->SetupAttachment(Owner->GetRootComponent());
+	Part->SetRelativeTransform(Relative);
+	Part->SetHiddenInGame(bInside);
+	Part->RegisterComponent();
+	LoaderParts.Add(Part);
+	if (bInside)
+	{
+		InsideParts.Add(Part);
+	}
+	return Part;
+}
+
+void UOSCargoSlideComponent::EnsureLoader()
+{
+	using OpenStations::RuntimeSlice::ELoaderMesh;
+	using OpenStations::RuntimeSlice::GetLoaderMesh;
+	UStaticMeshComponent* Station = StationBox.Get();
+	AActor* Owner = GetOwner();
+	if (HasLoader() || bLoaderFailed || !Station || !Owner || !Owner->GetRootComponent() || !IsViewerWithin(LoaderBuildDistance))
+	{
+		return;
+	}
+	const bool bTank = Station->GetFName() == StationTankName;
+	ArmX = bTank ? LoaderArmXTank : LoaderArmXFreight;
+	UStaticMesh* BoxMesh = GetLoaderMesh(bTank ? ELoaderMesh::FluidBox : ELoaderMesh::FreightBox);
+	UStaticMesh* Slat = GetLoaderMesh(ELoaderMesh::Slat);
+	UStaticMesh* Lid = GetLoaderMesh(ELoaderMesh::Lid);
+	UStaticMesh* Claw = GetLoaderMesh(ELoaderMesh::Claw);
+	UStaticMesh* Beam = LoadObject<UStaticMesh>(nullptr, LoaderBeamPath);
+	if (!BoxMesh || !Slat || !Lid || !Claw || !Beam)
+	{
+		bLoaderFailed = true;
+#if OPENSTATIONS_DEV_COMMANDS
+		UE_LOG(LogOpenStations, Warning, TEXT("[Dev] LOADER %s: missing meshes (box %d, slat %d, lid %d, claw %d, beam %d), bare slide"), *GetNameSafe(Owner),
+			BoxMesh ? 1 : 0, Slat ? 1 : 0, Lid ? 1 : 0, Claw ? 1 : 0, Beam ? 1 : 0);
+#endif
+		return;
+	}
+	// The base's box with a doorway in place of the whole one, which stays as collision and as the slide's end point.
+	AddPart(BoxMesh, Station->GetComponentTransform().GetRelativeTransform(Owner->GetRootComponent()->GetComponentTransform()), false);
+	Station->SetHiddenInGame(true);
+
+	Slats = NewObject<UInstancedStaticMeshComponent>(Owner, NAME_None, RF_Transient);
+	LoaderSetUpPart(Slats);
+	Slats->SetStaticMesh(Slat);
+	Slats->SetupAttachment(Owner->GetRootComponent());
+	Slats->RegisterComponent();
+	for (int32 Index = 0; Index < LoaderSlats; ++Index)
+	{
+		Slats->AddInstance(LoaderSlatTransform(Index, 0.0));
+	}
+	LoaderParts.Add(Slats);
+	AddPart(Beam, LoaderFitBeam(Beam, FVector(-765.0, 343.0, 874.0), FVector(765.0, 425.0, 952.0)), false);   // the housing
+	// The room behind the doorway, all from the ribbed lid: roof, floor, back (behind the deck's own wall) and ends. Shown
+	// with the shutter down too: beside it, one can look in (and through the box's one-sided walls).
+	const auto Facing = [](const FVector& Top, const FVector& Length) { return FRotationMatrix::MakeFromZX(Top, Length).ToQuat(); };
+	AddPart(Lid, FTransform(FQuat::Identity, FVector(3.0, 714.0, 870.0), FVector(1.008, 1.11, 1.0)), false);
+	AddPart(Lid, FTransform(FQuat::Identity, FVector(0.0, 708.0, 273.0), FVector(1.005, 1.13, 1.0)), false);
+	AddPart(Lid, FTransform(Facing(FVector(0.0, -1.0, 0.0), FVector(1.0, 0.0, 0.0)), FVector(0.0, 1045.0, 589.0), FVector(1.01, 1.138, 1.0)), false);
+	for (const double Side : { -1.0, 1.0 })
+	{
+		AddPart(Lid, FTransform(Facing(FVector(-Side, 0.0, 0.0), FVector(0.0, 1.0, 0.0)), FVector(Side * 760.0, 708.0, 589.0), FVector(0.392, 1.138, 1.0)), false);
+	}
+	const auto AddArm = [this, Beam](double X, double Half, double Y0, double Y1)
+	{
+		ArmRest.Add(LoaderFitBeam(Beam, FVector(X - Half, Y0, LoaderClawZ - Half), FVector(X + Half, Y1, LoaderClawZ + Half)));
+		Arms.Add(AddPart(Beam, ArmRest.Last(), true));
+	};
+	for (const double Side : { -1.0, 1.0 })
+	{
+		AddArm(Side * ArmX, 18.0, -306.0, 320.0);
+		AddArm(Side * ArmX, 24.0, 60.0, 430.0);
+		AddArm(Side * ArmX, 30.0, 410.0, 780.0);
+		Claws.Add(AddPart(Claw, FTransform::Identity, true));
+		Claws.Add(AddPart(Claw, FTransform::Identity, true));
+	}
+	LastPaint.Reset();
+	CopyPaint();
+	ApplyPose(FLoaderPose());
+	DevStats.bLoader = true;
+#if OPENSTATIONS_DEV_COMMANDS
+	UE_LOG(LogOpenStations, Log, TEXT("[Dev] LOADER %s: built, %d parts, paint %d floats"), *GetNameSafe(Owner), LoaderParts.Num(), LastPaint.Num());
+#endif
+}
+
+void UOSCargoSlideComponent::CopyPaint()
+{
+	const UStaticMeshComponent* Station = StationBox.Get();
+	if (!HasLoader() || !Station || Station->GetCustomPrimitiveData().Data == LastPaint)
+	{
+		return;
+	}
+	LastPaint = Station->GetCustomPrimitiveData().Data;
+	for (UPrimitiveComponent* Part : LoaderParts)
+	{
+		LoaderApplyPaint(Part, LastPaint);
+	}
+}
+
+void UOSCargoSlideComponent::Animate(double Fraction)
+{
+	Fraction = FMath::Clamp(Fraction, 0.0, 1.0);
+	if (HasLoader())
+	{
+		if (const UStaticMeshComponent* OnCar = HiddenCargo.Get(); OnCar && GetOwner())
+		{
+			const double Offset = GetOwner()->GetActorTransform().InverseTransformPosition(MeshCentre(OnCar)).X;
+			CarOffsetX = FMath::Clamp(Offset, -LoaderMaxCarOffset, LoaderMaxCarOffset);
+			if (CarOffsetX != Offset && !bCarOffsetClampLogged)
+			{
+				// The box still starts on the car's container, so the arms grip short of it. Not seen in tests (about 70 cm at most).
+				bCarOffsetClampLogged = true;
+				UE_LOG(LogOpenStations, Warning, TEXT("LOADER %s: car container %.0f cm off-centre, arms reach %.0f cm"), *GetNameSafe(GetOwner()),
+					Offset, LoaderMaxCarOffset);
+			}
+		}
+		ApplyPose(PoseAt(Fraction * LoaderSeconds));
+	}
+	// On the car, the car's own container shows if vanilla has it there. Our box stands in only off the car: the game may
+	// take some frames to draw a new component (its shaders), so it needs the time before.
+	UStaticMeshComponent* Cargo = HiddenCargo.Get();
+	const bool bOnCar = HasLoader() ? Pose.Lift <= 0.0 && Pose.Pull <= 0.0 : Fraction <= 0.0;
+	if (bOnCar && Cargo && Cargo->GetVisibleFlag())
+	{
+		LoaderSetHidden(Cargo, bCargoHiddenBefore);
+		HideBox();
+		return;
+	}
+	LoaderSetHidden(Cargo, true);
+	if (!HasLoader())
+	{
+		PlaceBox(Ease(Fraction));
+		return;
+	}
+	const UStaticMesh* Mesh = Box ? Box->GetStaticMesh() : nullptr;
+	if (!Cargo || !Mesh)
+	{
+		HideBox();
+		return;
+	}
+	// From where the car's container sits: up with the lift, and to the middle of the base's box with the pull. (Freight and
+	// tank meshes share an origin, so a container the car doesn't have yet lands where vanilla shows it.)
+	const FTransform Base = GetOwner()->GetActorTransform();
+	FTransform Where = Cargo->GetComponentTransform();
+	const FVector Centre = Base.InverseTransformPosition(Where.TransformPosition(Mesh->GetBounds().Origin));
+	Where.AddToTranslation(Base.TransformVectorNoScale(FVector(-Centre.X * Pose.Shift, (LoaderTravel - Centre.Y) * Pose.Pull, Pose.Lift * LoaderLift)));
+	Box->SetWorldTransform(Where);
+	LoaderSetHidden(Box, false);
+}
+
+void UOSCargoSlideComponent::ApplyPose(const FLoaderPose& NewPose)
+{
+	Pose = NewPose;
+	if (!HasLoader())
+	{
+		return;
+	}
+	const bool bInside = Pose.Open > 0.0 || Pose.Extend > 0.0;
+	if (bInside != bInsideShown)
+	{
+		bInsideShown = bInside;
+		for (UStaticMeshComponent* Part : InsideParts)
+		{
+			LoaderSetHidden(Part, !bInside);
+		}
+	}
+	TArray<FTransform> SlatTransforms;
+	for (int32 Index = 0; Index < LoaderSlats; ++Index)
+	{
+		SlatTransforms.Add(LoaderSlatTransform(Index, Pose.Open));
+	}
+	Slats->BatchUpdateInstancesTransforms(0, SlatTransforms, false, true, true);
+	if (bInside)
+	{
+		// Reaching out, the arm goes all the way and the tube half of it; the sleeve only rises with the lift.
+		const double Back = (1.0 - Pose.Extend) * LoaderTravel;
+		const double Up = Pose.Lift * LoaderLift;
+		const double Along = CarOffsetX * (1.0 - Pose.Shift);   // over the car's container until the traverse
+		constexpr double Shares[3] = { 1.0, 0.5, 0.0 };
+		for (int32 Index = 0; Index < Arms.Num(); ++Index)
+		{
+			FTransform Where = ArmRest[Index];
+			Where.AddToTranslation(FVector(Along, Back * Shares[Index % 3], Up));
+			Arms[Index]->SetRelativeTransform(Where);
+		}
+		for (int32 Index = 0; Index < Claws.Num(); ++Index)
+		{
+			// Stowed, a claw lies along the track toward the middle (outward it would reach past the doorway's ends):
+			// swinging down it stays beside the container.
+			const double SideX = Index < 2 ? -1.0 : 1.0;
+			const double SideY = Index % 2 == 0 ? -1.0 : 1.0;
+			const FQuat Swing(FVector::YAxisVector, SideX * (1.0 - Pose.Grip) * UE_DOUBLE_HALF_PI);
+			const FQuat Turn(FVector::ZAxisVector, SideY > 0.0 ? UE_DOUBLE_PI : 0.0);
+			Claws[Index]->SetRelativeTransform(FTransform(Swing * Turn,
+				FVector(SideX * ArmX + Along, SideY * (CargoHalfWidth + LoaderClawGap) + Back, LoaderClawZ + Up), LoaderClawScale));
+		}
+	}
+	PlaceCarCopy(Pose.Stakes);
+}
+
+void UOSCargoSlideComponent::StepRetreat(double DeltaSeconds)
+{
+	FLoaderPose Next = Pose;
+	Next.Pull = 0.0;
+	Next.Stakes = 0.0;
+	if (Next.Shift > 0.0)
+	{
+		Next.Shift = FMath::Max(0.0, Next.Shift - DeltaSeconds / 0.7);
+	}
+	else if (Next.Grip > 0.0)
+	{
+		Next.Grip = FMath::Max(0.0, Next.Grip - DeltaSeconds / 0.4);
+	}
+	else if (Next.Extend > 0.0)
+	{
+		Next.Extend = FMath::Max(0.0, Next.Extend - DeltaSeconds / 1.2);
+	}
+	else
+	{
+		Next.Open = FMath::Max(0.0, Next.Open - DeltaSeconds / 1.2);
+	}
+	ApplyPose(Next);
+	if (Next.IsHome())
+	{
+		ApplyPose(FLoaderPose());
+		bRetreat = false;
+		SetComponentTickInterval(IdleTickInterval);
+	}
+}
+
+void UOSCargoSlideComponent::PrepareCarCopy(AFGFreightWagon* Wagon)
+{
+	using OpenStations::RuntimeSlice::ELoaderMesh;
+	using OpenStations::RuntimeSlice::GetLoaderMesh;
+	USkeletalMeshComponent* Car = Wagon ? Wagon->GetMesh() : nullptr;
+	if (HiddenCar.IsValid() && HiddenCar.Get() != Car)
+	{
+		HideCarCopy();
+	}
+	// Only the vanilla car: the copy is of its mesh. (A car another mod changed keeps its own look, stakes up.)
+	UStaticMesh* Body = GetLoaderMesh(ELoaderMesh::CarBody);
+	UStaticMesh* Stakes[2] = { GetLoaderMesh(ELoaderMesh::CarStakesRight), GetLoaderMesh(ELoaderMesh::CarStakesLeft) };
+	if (!HasLoader() || !Car || HiddenCar.IsValid() || Car->bHiddenInGame || !Car->GetSkeletalMeshAsset()
+		|| Car->GetSkeletalMeshAsset()->GetFName() != LoaderCarMeshName || !Body || !Stakes[0] || !Stakes[1])
+	{
+		return;
+	}
+	const auto Dress = [Car](UStaticMeshComponent* Part)
+	{
+		LoaderCopyLighting(Car, Part);
+		// The same sections in the same order as the car's mesh, so its materials (and paint) go on by index.
+		for (int32 Index = 0; Index < FMath::Min(Part->GetNumMaterials(), Car->GetNumMaterials()); ++Index)
+		{
+			Part->SetMaterial(Index, Car->GetMaterial(Index));
+		}
+		LoaderApplyPaint(Part, Car->GetCustomPrimitiveData().Data);
+	};
+	const auto Make = [this](UStaticMesh* Mesh)
+	{
+		UStaticMeshComponent* Part = NewObject<UStaticMeshComponent>(GetOwner(), NAME_None, RF_Transient);
+		LoaderSetUpPart(Part);
+		Part->SetStaticMesh(Mesh);
+		Part->SetHiddenInGame(true);
+		Part->RegisterComponent();   // not attached: it stands where the car does
+		return Part;
+	};
+	if (!CarBody)
+	{
+		CarBody = Make(Body);
+		CarStakes.Add(Make(Stakes[0]));
+		CarStakes.Add(Make(Stakes[1]));
+	}
+	HiddenCar = Car;
+	bCarHiddenBefore = Car->bHiddenInGame;
+	StationSide = (GetOwner()->GetActorRightVector() | Car->GetRightVector()) >= 0.0 ? 0 : 1;
+	Dress(CarBody);
+	for (UStaticMeshComponent* Part : CarStakes)
+	{
+		Dress(Part);
+	}
+}
+
+void UOSCargoSlideComponent::HideCarCopy()
+{
+	LoaderSetHidden(CarBody, true);
+	for (UStaticMeshComponent* Part : CarStakes)
+	{
+		LoaderSetHidden(Part, true);
+	}
+	if (USkeletalMeshComponent* Car = HiddenCar.Get())
+	{
+		Car->SetHiddenInGame(bCarHiddenBefore);
+	}
+	HiddenCar.Reset();
+}
+
+void UOSCargoSlideComponent::PlaceCarCopy(double StakesDown)
+{
+	USkeletalMeshComponent* Car = HiddenCar.Get();
+	if (!Car || !CarBody)
+	{
+		return;
+	}
+	// The car itself while its stakes are up (and so the copy has a second to get its shaders, as in Animate).
+	const bool bCopy = StakesDown > 0.0;
+	LoaderSetHidden(Car, bCopy || bCarHiddenBefore);
+	LoaderSetHidden(CarBody, !bCopy);
+	DevStats.bCarCopy |= bCopy;
+	CarBody->SetWorldTransform(Car->GetComponentTransform());
+	for (int32 Side = 0; Side < CarStakes.Num(); ++Side)
+	{
+		const double Height = Side == StationSide ? 1.0 - StakesDown : 1.0;
+		CarStakes[Side]->SetWorldTransform(FTransform(FQuat::Identity, FVector(0.0, 0.0, LoaderStakeFootZ), FVector(1.0, 1.0, FMath::Max(Height, 0.01))) * Car->GetComponentTransform());
+		LoaderSetHidden(CarStakes[Side], !bCopy || Height < 0.02);
+	}
+}
+
+void UOSCargoSlideComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	if (bCycling)
+	{
+		StopCycle(TEXT("base gone"));
+	}
+	HideCarCopy();
+	for (UPrimitiveComponent* Part : LoaderParts)
+	{
+		if (Part)
+		{
+			Part->DestroyComponent();
+		}
+	}
+	LoaderParts.Reset();
+	InsideParts.Reset();
+	Arms.Reset();
+	Claws.Reset();
+	Slats = nullptr;
+	for (UStaticMeshComponent* Part : CarStakes)
+	{
+		if (Part)
+		{
+			Part->DestroyComponent();
+		}
+	}
+	CarStakes.Reset();
+	if (CarBody)
+	{
+		CarBody->DestroyComponent();
+		CarBody = nullptr;
+	}
+	if (Box)
+	{
+		Box->DestroyComponent();
+		Box = nullptr;
+	}
+	Super::EndPlay(EndPlayReason);
+}

@@ -1,8 +1,8 @@
 {
 	"FileVersion": 3,
 	"Version": 0,
-	"VersionName": "0.1.0",
-	"SemVersion": "0.1.0",
+	"VersionName": "0.1.1",
+	"SemVersion": "0.1.1",
 	"GameVersion": ">=520140",
 	"FriendlyName": "Open Stations",
 	"Description": "Modular, compact train station pieces: station, freight and fluid bases with optional gantries, walkways and middle spans. Open source.",

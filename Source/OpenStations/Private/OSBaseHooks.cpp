@@ -4,6 +4,7 @@
 #include "OSCargoSlideComponent.h"
 #include "OSCraneDrive.h"
 #include "OSPieceRegistry.h"
+#include "OSPortHole.h"
 #include "OSStationPiece.h"
 #include "OpenStationsConstants.h"
 #include "OpenStationsLog.h"
@@ -215,7 +216,8 @@ public:
 				const FBaseFootprint* Mine = BaseHooks::FindFootprint(Self->GetBuildClass());
 				const AActor* Target = Mine ? Hit.GetActor() : nullptr;
 				const FBaseFootprint* Theirs = Target ? BaseHooks::FindFootprint(Target->GetClass()) : nullptr;
-				if (!Theirs)
+				// Over/under bases have no deck to snap behind: vanilla chaining for them, and nothing snaps behind them.
+				if (!Theirs || Mine->Placement != EOSBasePlacement::Side || Theirs->Placement != EOSBasePlacement::Side)
 				{
 					return;  // vanilla snapping
 				}
@@ -283,6 +285,22 @@ void OpenStations::BaseHooks::ApplyBaseFootprints()
 		// references (the loading/unloading layouts) was otherwise purged by the next garbage collection, leaving dangling
 		// pointers here and in OSLayoutModes (dev28 crash: "Assertion failed: mBuildClass" on the first layout build).
 		Class->AddToRoot();
+		GFootprintByClass.Add(Class, &Base);
+		TArray<FFGClearanceData>& Clearance = Defaults->*FOSBuildableClearanceAccess::Clearance();
+		if (Base.Placement != EOSBasePlacement::Side)
+		{
+			// Over/under bases: one box, the 8 m lane, from the pit's floor (or the ground: over, and under without a pit)
+			// to the frame's top or the train envelope's.
+			FFGClearanceData Lane;
+			const bool bOver = Base.Placement == EOSBasePlacement::Over;
+			Lane.ClearanceBox = FBox(FVector(-BaseHalfLength, -VerticalHalfWidth, bOver || !Base.bPit ? 0.0 : UnderPitBottom),
+				FVector(BaseHalfLength, VerticalHalfWidth, bOver ? OverFrameTop : TrackClearanceHeight));
+			Clearance.Reset();
+			Clearance.Add(Lane);
+			UE_LOG(LogOpenStations, Log, TEXT("%s: clearance lane Y +-%.0f Z %.0f..%.0f (%s track)"), *Class->GetName(), VerticalHalfWidth,
+				Lane.ClearanceBox.Min.Z, Lane.ClearanceBox.Max.Z, bOver ? TEXT("over") : TEXT("under"));
+			continue;
+		}
 		// Two boxes: the train envelope over the track, and the deck on one side.
 		const double Sign = Base.bDeckOnMinusY ? -1.0 : 1.0;
 		const double DeckNear = FMath::Min(Sign * DeckBackEdge, Sign * DeckFarEdge);
@@ -291,8 +309,6 @@ void OpenStations::BaseHooks::ApplyBaseFootprints()
 		Track.ClearanceBox = FBox(FVector(-BaseHalfLength, -DeckBackEdge, 0.0), FVector(BaseHalfLength, DeckBackEdge, TrackClearanceHeight));
 		FFGClearanceData Deck;
 		Deck.ClearanceBox = FBox(FVector(-BaseHalfLength, DeckNear, 0.0), FVector(BaseHalfLength, DeckFar, Base.DeckClearanceHeight));
-		GFootprintByClass.Add(Class, &Base);
-		TArray<FFGClearanceData>& Clearance = Defaults->*FOSBuildableClearanceAccess::Clearance();
 		Clearance.Reset();
 		Clearance.Add(Track);
 		Clearance.Add(Deck);
@@ -439,12 +455,26 @@ void OpenStations::BaseHooks::OnBaseBeganPlay(AFGBuildableTrainPlatform* Self, c
 		PivotVerticalBeltPorts(Self);
 		// Every machine (the outline is drawn locally; a tag costs nothing on a server): hidden vanilla parts out of the dismantle outline.
 		KeepHiddenPartsOutOfOutline(Self);
-		// Every machine that renders: the container slides in from the side instead of the hidden vanilla crane.
+		// Every machine that renders: the container slides in from the side instead of the hidden vanilla crane; over-track
+		// bases hoist it up through a hatch; under-track bases lower the car into their pit.
+		const OpenStations::FBaseFootprint* Footprint = OpenStations::BaseHooks::FindFootprint(Self->GetClass());
+		const OpenStations::EOSBasePlacement Placement = Footprint ? Footprint->Placement : OpenStations::EOSBasePlacement::Side;
 		if (AFGBuildableTrainPlatformCargo* SlideBase = Cast<AFGBuildableTrainPlatformCargo>(Self))
 		{
-			UOSCargoSlideComponent::AddTo(SlideBase);
-			// With a crane gantry, the vanilla crane instead (switched between transfers).
-			UOSCraneDrive::AddTo(SlideBase, SlideBase->FindComponentByClass<UOSCargoSlideComponent>());
+			if (Placement == OpenStations::EOSBasePlacement::Side)
+			{
+				UOSCargoSlideComponent::AddTo(SlideBase);
+				// With a crane gantry, the vanilla crane instead (switched between transfers).
+				UOSCraneDrive::AddTo(SlideBase, SlideBase->FindComponentByClass<UOSCargoSlideComponent>());
+			}
+			else if (Placement == OpenStations::EOSBasePlacement::Over)
+			{
+				UOSCargoSlideComponent::AddTo(SlideBase, EOSCargoLoaderKind::Over);
+			}
+			else if (Placement == OpenStations::EOSBasePlacement::Under)
+			{
+				UOSCargoSlideComponent::AddTo(SlideBase, EOSCargoLoaderKind::Under);
+			}
 		}
 			// The vanilla station's name text sat on its (hidden) building, 20 m up; its Blueprint re-shows it even when
 			// the asset hides or shrinks it (showcases #11, #12). Hide it at runtime, every machine, after that has run.
@@ -474,6 +504,8 @@ void OpenStations::BaseHooks::OnBaseBeganPlay(AFGBuildableTrainPlatform* Self, c
 			// Next tick, so the pieces of a loading save have begun play too.
 			Self->GetWorldTimerManager().SetTimerForNextTick(FTimerDelegate::CreateWeakLambda(Self, [Self]()
 			{
+				// Vertical belt ports: a floor hole each, so conveyor lifts can connect (a loading save keeps its holes).
+				AOSPortHole::EnsureFor(Self);
 				const UOSPieceRegistry* Registry = UOSPieceRegistry::Get(Self->GetWorld());
 				if (!Registry)
 				{

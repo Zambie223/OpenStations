@@ -10,6 +10,7 @@
 #include "OSCargoSlideComponent.h"
 #include "OSCraneDrive.h"
 #include "OSPieceRegistry.h"
+#include "OSPortHole.h"
 #include "OSStationPiece.h"
 #include "FGFactoryColoringTypes.h"
 
@@ -17,6 +18,7 @@
 #include "Buildables/FGBuildableRailroadStation.h"
 #include "Buildables/FGBuildableTrainPlatform.h"
 #include "Buildables/FGBuildableTrainPlatformCargo.h"
+#include "Buildables/FGBuildableConveyorLift.h"
 #include "OSBaseHooks.h"
 #include "OSLayoutModes.h"
 #include "FGTextRenderer.h"
@@ -34,6 +36,7 @@
 #include "FGTimeSubsystem.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Camera/PlayerCameraManager.h"
+#include "Components/CapsuleComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Engine/OverlapResult.h"
@@ -46,6 +49,7 @@
 #include "Equipment/FGBuildGunBuild.h"
 #include "Equipment/FGBuildGun.h"
 #include "FGBuildableSubsystem.h"
+#include "FGLightweightBuildableSubsystem.h"
 #include "FGCharacterPlayer.h"
 #include "FGCircuitConnectionComponent.h"
 #include "FGClearanceInterface.h"
@@ -55,6 +59,12 @@
 #include "FGCharacterMovementComponent.h"
 #include "FGLadderComponent.h"
 #include "FGPipeConnectionComponent.h"
+#include "FGPipeNetwork.h"
+#include "FGPipeSubsystem.h"
+#include "Buildables/FGBuildableConveyorBase.h"
+#include "Buildables/FGBuildablePipeline.h"
+#include "Buildables/FGBuildablePipeReservoir.h"
+#include "Buildables/FGBuildableStorage.h"
 #include "FGRecipe.h"
 #include "FGRecipeManager.h"
 #include "FGSchematic.h"
@@ -63,6 +73,8 @@
 #include "FGTrainStationIdentifier.h"
 #include "GameFramework/PlayerController.h"
 #include "HAL/IConsoleManager.h"
+#include "FGGameUserSettings.h"
+#include "Misc/Variant.h"
 #include "Hologram/FGBuildableHologram.h"
 #include "Hologram/FGHologram.h"
 #include "Containers/Ticker.h"
@@ -395,6 +407,11 @@ namespace
 		 * around, and the train never docked).
 		 */
 		bool bFromAbove = false;
+		/** bFromAbove: how high above Point to stand. Over the 15.8 m over-track lane when building one, or the player
+		 * stands inside the new base's clearance (dev75: StationOver failed with FGCDEncroachingPlayer on every try). */
+		double AboveHeight = 1200.0;
+		/** bFromAbove: how far out along Approach to stand. */
+		double AboveOut = 300.0;
 		/**
 		 * Track vehicles: added to the hologram's scroll value once, at the first aim (a rebuild of a vehicle that came out
 		 * the wrong way round). A vehicle's direction follows the build gun's player-relative rotation carried over from
@@ -489,7 +506,7 @@ namespace
 		const FVector Approach = Target.Approach.GetSafeNormal2D();
 		if (Target.bFromAbove && !Approach.IsZero())
 		{
-			return Target.Point + Approach * 300.0 + FVector(0.0, 0.0, 1200.0);
+			return Target.Point + Approach * Target.AboveOut + FVector(0.0, 0.0, Target.AboveHeight);
 		}
 		if (!Approach.IsZero() && Try == 0)
 		{
@@ -569,7 +586,12 @@ namespace
 		{
 			Movement->SetMovementMode(MOVE_Flying); // dev harness only: hold the stand point in the air
 		}
-		Player->TeleportTo(Stand, (Target - Stand).Rotation());
+		if (!Player->TeleportTo(Stand, (Target - Stand).Rotation()))
+		{
+			// dev102: the mirrored station's stand above chain A's deck end missed in the full showcase only; say so.
+			OSDevReport(*GLog, FString::Printf(TEXT("Build %s try %d: TELEPORT REFUSED at %s (player stays at %s)"), *Job->Label, Job->Try,
+				*OSDevVec(Stand), *OSDevVec(Player->GetActorLocation())));
+		}
 		// Each step is its own one-shot timer, so no callback ever clears the timer it is running in.
 		FTimerHandle AimHandle;
 		World->GetTimerManager().SetTimer(AimHandle, FTimerDelegate::CreateWeakLambda(World, [World, Job, Target, Aim]()
@@ -582,10 +604,14 @@ namespace
 				UFGBuildGunStateBuild* State = P && P->GetBuildGun() ? Cast<UFGBuildGunStateBuild>(P->GetBuildGun()->GetCurrentState()) : nullptr;
 				if (AFGHologram* Hologram = State ? State->GetHologram() : nullptr)
 				{
+					// Through ScrollRotate, as the player's scroll input: a track vehicle hologram turns its track direction
+					// there (FGRailroadVehicleHologram::mScrollTrackDirection); the plain scroll value never reaches it
+					// (dev70: values 0..1440 set, every rebuilt vehicle still turned 0).
 					const int32 Before = Hologram->GetScrollRotateValue();
-					Hologram->SetScrollRotateValue(Before + Aim.ExtraScroll);
+					Hologram->ScrollRotate(1, Aim.ExtraScroll);
 					Job->bScrollApplied = true;
-					OSDevReport(*GLog, FString::Printf(TEXT("Build %s try %d: scroll %d -> %d"), *Job->Label, Job->Try, Before, Hologram->GetScrollRotateValue()));
+					OSDevReport(*GLog, FString::Printf(TEXT("Build %s try %d: ScrollRotate(1, %d), scroll value %d -> %d"), *Job->Label, Job->Try,
+						Aim.ExtraScroll, Before, Hologram->GetScrollRotateValue()));
 				}
 			}
 			FTimerHandle FireHandle;
@@ -617,8 +643,9 @@ namespace
 				// Don't fire at the wrong thing: a build there would say nothing about the piece under test.
 				if (Aim.Expected.IsValid() && Hit.GetActor() != Aim.Expected.Get())
 				{
-					OSDevReport(*GLog, FString::Printf(TEXT("Build %s try %d: AIM MISS, hit %s, expected %s; not fired"),
-						*Job->Label, Job->Try, *GetNameSafe(Hit.GetActor()), *GetNameSafe(Aim.Expected.Get())));
+					OSDevReport(*GLog, FString::Printf(TEXT("Build %s try %d: AIM MISS, hit %s at %s from camera %s, expected %s; not fired"),
+						*Job->Label, Job->Try, *GetNameSafe(Hit.GetActor()), Hit.bBlockingHit ? *OSDevVec(Hit.ImpactPoint) : TEXT("-"),
+						C && C->PlayerCameraManager ? *OSDevVec(C->PlayerCameraManager->GetCameraLocation()) : TEXT("-"), *GetNameSafe(Aim.Expected.Get())));
 					if (++Job->Try < 3)
 					{
 						OSDevGunTry(World, Job);
@@ -848,6 +875,7 @@ namespace
 	{
 		FVector Target;
 		FVector EyeOffset = FVector(-3500.0, -3500.0, 2800.0);
+		bool bSkip = false;  // a showcase group left out (-OpenStationsShowcaseOnly): no shot, but the others keep their numbers
 	};
 
 	struct FOSDevPlan
@@ -936,8 +964,10 @@ namespace
 			const FVector Half = bBelt ? FVector(108.0, 112.0, 457.5) : FVector(75.0, 75.0, 425.0);
 			const FVector Centre = Entry.Port->GetComponentLocation() + FVector(0.0, 0.0, bBelt ? 392.5 : 425.0);
 			const FVector Local = Entry.Base->GetActorTransform().InverseTransformPosition(Entry.Port->GetComponentLocation());
-			// The one-sided deck runs from the track's edge (base Y 290) out to Y 1314.
-			const bool bOnDeck = Local.Y - Half.Y >= 290.0 - 0.5 && Local.Y + Half.Y <= 1314.0 + 0.5;
+			// The one-sided deck runs from the track's edge (base Y 290) out to Y 1314. Over-track bases have no deck (their
+			// ports are over the track, base Y 0): the rule is for deck ports only (dev87: it failed all 8 over ports).
+			const bool bDeckPort = Local.Y > 290.0;
+			const bool bOnDeck = !bDeckPort || (Local.Y - Half.Y >= 290.0 - 0.5 && Local.Y + Half.Y <= 1314.0 + 0.5);
 			TArray<FOverlapResult> Hits;
 			World->OverlapMultiByObjectType(Hits, Centre, Entry.Base->GetActorQuat(), FCollisionObjectQueryParams(FCollisionObjectQueryParams::AllObjects),
 				FCollisionShape::MakeBox(Half), FCollisionQueryParams(TEXT("OSDevUpPort"), false));
@@ -1043,6 +1073,9 @@ namespace
 			BeamsBefore, BeamsNow));
 	}
 
+	void OSDevShoot(UWorld* World, const TArray<FOSDevShot>& Focus, const FString& Directory, int32 Index, TFunction<void()> Done,
+		const FString& Prefix, float Settle);
+
 	/**
 	 * LADDER: the player climbs Piece's tallest active ladder the way a player does: stands at its foot facing it and pushes
 	 * forward for Seconds, looking up. Passes when vanilla's ladder took the player (CMM_Ladder) and they rose MinRise.
@@ -1084,37 +1117,89 @@ namespace
 		const FVector Foot = Ladder->GetComponentLocation() - FVector(0.0, 0.0, Extent.Z);
 		const FVector Stand = Foot - Wall * (Extent.X + 70.0) + FVector(0.0, 0.0, Player->GetSimpleCollisionHalfHeight() + 10.0);
 		// Pitch 0 on the way in: vanilla grabs only while the look is within mClimbableLookAngle (20) of the ladder (dev68:
-		// pitch 30, walked into the box, never grabbed); 15 up once on it, to climb up.
+		// pitch 30, walked into the box, never grabbed); 60 up once on it, to climb up.
 		FRotator Look = Wall.Rotation();
 		Look.Pitch = 0.0;
 		Player->TeleportTo(Stand, Look);
 		Controller->SetControlRotation(Look);
 		// The build steps hold the player flying; a ladder only takes a walking or falling player.
 		Movement->SetMovementMode(MOVE_Falling);
-		struct FClimb { double StartZ = 0.0; double MaxZ = -1e9; bool bOnLadder = false; bool bOurs = false; int32 Ticks = 0; };
+		// Trace axes: W into the wall, U up the ladder, S across it (as vanilla's PhysLadder: it centres the climber along
+		// S only and relies on what's behind the ladder to stop them along W).
+		const FVector ClimbAxis = Ladder->mClimbDirection.IsNearlyZero() ? FVector::UpVector : Ladder->mClimbDirection.GetSafeNormal();
+		const FVector SideAxis = FVector::CrossProduct(ClimbAxis, Wall).GetSafeNormal();
+		const FVector BoxCentre = Ladder->GetComponentLocation();
+		auto Rel = [BoxCentre, Wall, SideAxis, ClimbAxis](const FVector& At)
+		{
+			const FVector D = At - BoxCentre;
+			return FString::Printf(TEXT("W %+.0f S %+.0f U %+.0f"), D | Wall, D | SideAxis, D | ClimbAxis);
+		};
+		{
+			// What stops a climber along W: the first blocking hit of the player's capsule swept from the stand spot into the
+			// wall, at three heights on the ladder.
+			const float Radius = Player->GetCapsuleComponent()->GetScaledCapsuleRadius();
+			const float HalfHeight = Player->GetCapsuleComponent()->GetScaledCapsuleHalfHeight();
+			FCollisionQueryParams Params(TEXT("OSDevLadderBehind"), false, Player);
+			TArray<FString> Behind;
+			for (const double Up : { -Extent.Z + HalfHeight + 20.0, 0.0, Extent.Z - HalfHeight - 20.0 })
+			{
+				const FVector From = BoxCentre - Wall * (Extent.X + Radius + 60.0) + ClimbAxis * Up;
+				FHitResult Hit;
+				const bool bHit = World->SweepSingleByChannel(Hit, From, From + Wall * (Extent.X * 2.0 + Radius * 2.0 + 300.0), FQuat::Identity,
+					ECC_Pawn, FCollisionShape::MakeCapsule(Radius, HalfHeight), Params);
+				Behind.Add(bHit ? FString::Printf(TEXT("U %+.0f: %s/%s at %s"), Up, *GetNameSafe(Hit.GetActor()), *GetNameSafe(Hit.GetComponent()), *Rel(Hit.Location))
+					: FString::Printf(TEXT("U %+.0f: nothing within %.0f"), Up, Extent.X * 2.0 + Radius * 2.0 + 300.0));
+			}
+			UE_LOG(LogOpenStations, Log, TEXT("[Dev] LADDER %s %s: climb %s, wall %s, look %.0f / end %.0f, extent %s, capsule r %.0f hh %.0f; behind: %s"),
+				*GetNameSafe(Piece), *Ladder->GetName(), *Ladder->mClimbDirection.ToCompactString(), *Ladder->mWallDirection.ToCompactString(),
+				Ladder->mClimbableLookAngle, Ladder->mEndClimbingLookAngle, *Extent.ToCompactString(), Radius, HalfHeight, *FString::Join(Behind, TEXT("; ")));
+		}
+		struct FClimb { double StartZ = 0.0; double MaxZ = -1e9; bool bOnLadder = false; bool bOurs = false; bool bWasClimbing = false; int32 Ticks = 0; FDelegateHandle Input; };
 		TSharedRef<FClimb> Climb = MakeShared<FClimb>();
 		TSharedRef<FTimerHandle> Handle = MakeShared<FTimerHandle>();
-		// 1 s for the teleport to settle, then Seconds of input at 50 Hz.
+		// 1 s for the teleport to settle, then Seconds of input on every frame, with the bookkeeping at 50 Hz.
 		FTimerHandle Settle;
-		World->GetTimerManager().SetTimer(Settle, FTimerDelegate::CreateWeakLambda(World, [World, Piece, MinRise, Seconds, Done, Controller, Player, Movement, Ladder, Wall, Look, Stand, Climb, Handle]()
+		World->GetTimerManager().SetTimer(Settle, FTimerDelegate::CreateWeakLambda(World, [World, Piece, MinRise, Seconds, Done, Controller, Player, Movement, Ladder, Wall, Look, Stand, Climb, Handle, Rel]()
 		{
 			Climb->StartZ = Player->GetActorLocation().Z;
-			World->GetTimerManager().SetTimer(*Handle, FTimerDelegate::CreateWeakLambda(World, [World, Piece, MinRise, Seconds, Done, Controller, Player, Movement, Ladder, Wall, Look, Stand, Climb, Handle]()
+			// As a player: forward (into the wall) on EVERY frame, before the actors tick, looking up once on. Vanilla's
+			// PhysLadder climbs only on frames with input (into the climb + wall half-space) and brakes on the others: input
+			// from the 50 Hz timer reached ~30% of the ~170 frames a second the off-screen game runs, and the climber crept
+			// up 8 cm/s (dev87 trace; dev70-86 pushed straight up, also from the timer).
+			Climb->Input = FWorldDelegates::OnWorldPreActorTick.AddWeakLambda(World, [World, Controller, Player, Movement, Wall, Look](UWorld* Ticking, ELevelTick, float)
+			{
+				if (Ticking != World || !IsValid(Player) || !IsValid(Controller) || !IsValid(Movement))
+				{
+					return;
+				}
+				FRotator Now = Look;
+				Now.Pitch = Movement->IsClimbingOnLadder() ? 30.0 : 0.0;
+				Controller->SetControlRotation(Now);
+				Player->AddMovementInput(Wall, 1.0f);
+			});
+			World->GetTimerManager().SetTimer(*Handle, FTimerDelegate::CreateWeakLambda(World, [World, Piece, MinRise, Seconds, Done, Controller, Player, Movement, Ladder, Wall, Look, Stand, Climb, Handle, Rel]()
 			{
 				// Clearing this timer destroys this lambda and everything it captured: copy what's needed first.
 				if (!IsValid(Player) || !IsValid(Controller) || !IsValid(Movement) || !IsValid(Ladder))
 				{
 					const TFunction<void()> Finish = Done;
+					FWorldDelegates::OnWorldPreActorTick.Remove(Climb->Input);
 					World->GetTimerManager().ClearTimer(*Handle);
 					OSDevReport(*GLog, TEXT("LADDER FAIL: the player or the ladder went away mid-climb"));
 					Finish();
 					return;
 				}
-				FRotator Now = Look;
-				Now.Pitch = Movement->IsClimbingOnLadder() ? 15.0 : 0.0;
-				Controller->SetControlRotation(Now);
-				Player->AddMovementInput(Wall, 1.0f);
-				Climb->bOnLadder |= Movement->IsClimbingOnLadder();
+				const bool bClimbing = Movement->IsClimbingOnLadder();
+				// Trace: every change of the climbing state, and every 0.5 s.
+				if (bClimbing != Climb->bWasClimbing || Climb->Ticks % 25 == 0)
+				{
+					UE_LOG(LogOpenStations, Log, TEXT("[Dev] LADDER trace %s t %.2f: climbing %d (mode %d/%d, ladder %s), at %s, velocity %s, accel %s"),
+						*Ladder->GetName(), Climb->Ticks * 0.02f, bClimbing ? 1 : 0, (int32)Movement->MovementMode, (int32)Movement->CustomMovementMode,
+						*GetNameSafe(Movement->GetOnLadder()), *Rel(Player->GetActorLocation()), *Movement->Velocity.ToCompactString(),
+						*Movement->GetCurrentAcceleration().ToCompactString());
+				}
+				Climb->bWasClimbing = bClimbing;
+				Climb->bOnLadder |= bClimbing;
 				Climb->bOurs |= Movement->GetOnLadder() == Ladder;
 				Climb->MaxZ = FMath::Max(Climb->MaxZ, Player->GetActorLocation().Z);
 				if (++Climb->Ticks < FMath::RoundToInt(Seconds * 50.f))
@@ -1130,14 +1215,132 @@ namespace
 					static_cast<int32>(Ladder->GetCollisionEnabled()),
 					Cast<AOSStationPiece>(Piece) ? *Cast<AOSStationPiece>(Piece)->GetAppliedKitTag().ToString() : TEXT("-"));
 				const TFunction<void()> Finish = Done;
+				FWorldDelegates::OnWorldPreActorTick.Remove(Climb->Input);
+				// A look down at the ladder's top (Ladder_<ladder>_00.png): the floor opening it climbs through, if any.
+				FOSDevShot Top;
+				Top.Target = Ladder->GetComponentLocation() + Ladder->GetUpVector() * Ladder->GetScaledBoxExtent().Z;
+				Top.EyeOffset = -Wall * 250.0 + FVector(0.0, 0.0, 350.0) + FVector::CrossProduct(FVector::UpVector, Wall) * 120.0;
+				const FString Prefix = FString::Printf(TEXT("Ladder_%s_"), *Ladder->GetName());
+				TWeakObjectPtr<APlayerController> WeakController = Controller;
+				TWeakObjectPtr<AFGCharacterPlayer> WeakPlayer = Player;
 				World->GetTimerManager().ClearTimer(*Handle);
 				OSDevReport(*GLog, Line);
-				Finish();
+				FString Directory;
+				if (!FParse::Value(FCommandLine::Get(), TEXT("-OpenStationsShotDir="), Directory))
+				{
+					Directory = FPaths::ProjectSavedDir() / TEXT("OpenStations");
+				}
+				OSDevShoot(World, { Top }, Directory, 0, [Finish, WeakController, WeakPlayer]()
+				{
+					// Back to the player's own view: the build steps after this aim from the player's camera.
+					if (WeakController.IsValid() && WeakPlayer.IsValid())
+					{
+						WeakController->SetViewTarget(WeakPlayer.Get());
+					}
+					Finish();
+				}, Prefix, 1.5f);
 			}), 0.02f, true);
 		}), 1.0f, false);
 	}
 
-	void OSDevPlaceAll(UWorld* World, TFunction<void(const TArray<FOSDevShot>&)> OnFinished, const bool bFixedSpot = false)
+	/**
+	 * The showcase's groups, from -OpenStationsShowcaseOnly=<list> (comma or plus separated; none given: everything).
+	 * Build groups: gantry (chain A and its gantries, walkways, spans, ladders, paint), pair (chain B, the back-to-back
+	 * pairs and the beam ends; builds gantry too, it needs chain A's gantries), upports (chain C, the up-port check and
+	 * the sampling), vertical (chains E, G and F), train (chain D with its cranes, and the train test). Check stages:
+	 * shots, dismantle, parts, lights. With groups but no stage named, shots, dismantle and parts run, and lights when
+	 * gantry is built (its counts need chain A's lit gantries).
+	 */
+	struct FOSDevShowcaseOnly
+	{
+		TSet<FString> Tokens;
+		bool All() const { return Tokens.Num() == 0; }
+		bool Has(const TCHAR* Token) const { return All() || Tokens.Contains(Token); }
+		bool Pair() const { return Has(TEXT("pair")); }
+		bool Gantry() const { return Pair() || Has(TEXT("gantry")); }
+		bool Stage(const TCHAR* Name) const
+		{
+			if (All() || Tokens.Contains(Name))
+			{
+				return true;
+			}
+			for (const TCHAR* Named : { TEXT("shots"), TEXT("dismantle"), TEXT("parts"), TEXT("lights") })
+			{
+				if (Tokens.Contains(Named))
+				{
+					return false;
+				}
+			}
+			return FCString::Strcmp(Name, TEXT("lights")) != 0 || Gantry();
+		}
+		static FOSDevShowcaseOnly FromCommandLine(FOutputDevice& Ar)
+		{
+			FOSDevShowcaseOnly Only;
+			FString List;
+			if (!FParse::Value(FCommandLine::Get(), TEXT("-OpenStationsShowcaseOnly="), List, false))
+			{
+				return Only;
+			}
+			List.ReplaceInline(TEXT("+"), TEXT(","));
+			TArray<FString> Parts;
+			List.ParseIntoArray(Parts, TEXT(","), true);
+			static const TSet<FString> Known = { TEXT("gantry"), TEXT("pair"), TEXT("upports"), TEXT("vertical"), TEXT("train"),
+				TEXT("shots"), TEXT("dismantle"), TEXT("parts"), TEXT("lights") };
+			for (FString Part : Parts)
+			{
+				Part = Part.TrimStartAndEnd().ToLower();
+				if (Known.Contains(Part))
+				{
+					Only.Tokens.Add(Part);
+				}
+				else
+				{
+					OSDevReport(Ar, FString::Printf(TEXT("SHOWCASE GROUPS FAIL: unknown group '%s' (known: gantry, pair, upports, vertical, train, shots, dismantle, parts, lights)"), *Part));
+				}
+			}
+			return Only;
+		}
+		FString Describe() const
+		{
+			if (All())
+			{
+				return TEXT("all");
+			}
+			TArray<FString> Built;
+			for (const TCHAR* Group : { TEXT("gantry"), TEXT("pair"), TEXT("upports"), TEXT("vertical"), TEXT("train") })
+			{
+				if (FCString::Strcmp(Group, TEXT("gantry")) == 0 ? Gantry() : Has(Group))
+				{
+					Built.Add(Group);
+				}
+			}
+			TArray<FString> Stages;
+			for (const TCHAR* Name : { TEXT("shots"), TEXT("dismantle"), TEXT("parts"), TEXT("lights") })
+			{
+				if (Stage(Name))
+				{
+					Stages.Add(Name);
+				}
+			}
+			return FString::Printf(TEXT("build %s; checks %s"), Built.Num() ? *FString::Join(Built, TEXT(",")) : TEXT("none"),
+				Stages.Num() ? *FString::Join(Stages, TEXT(",")) : TEXT("none"));
+		}
+	};
+
+	/**
+	 * A back-to-back aim at a station's deck: stand 5 m past the station's -X end and 9 m above the deck, on every try.
+	 * Clear of the new station's footprint behind the track and of the station's own gantry tower (deck middle).
+	 */
+	void OSDevPairAimFromAbove(FOSDevTarget& Out, const AActor* Station)
+	{
+		Out.Approach = -Station->GetActorForwardVector();
+		Out.bFromAbove = true;
+		Out.AboveOut = 500.0;
+		Out.AboveHeight = 900.0;
+	}
+
+	void OSDevPlaceAll(UWorld* World, TFunction<void(const TArray<FOSDevShot>&)> OnFinished, const bool bFixedSpot = false,
+		const FOSDevShowcaseOnly& Only = FOSDevShowcaseOnly())
 	{
 		AFGCharacterPlayer* Player = OSDevFirstPlayer(World);
 		if (!Player)
@@ -1148,21 +1351,42 @@ namespace
 		}
 		TSharedRef<FOSDevPlan> Plan = MakeShared<FOSDevPlan>();
 		Plan->OnFinished = OnFinished;
-		// The pad: 22 x 21 tiles of 8 m, X from about -48 m to +128 m and Y from -44 m to +124 m around the origin (chains C
+		// The pad: 22 x 22 tiles of 8 m, X from about -48 m to +128 m and Y from -52 m to +124 m around the origin (chains C
 		// and D reach X +104 m and Y +119 m), 100 m above the player so terrain doesn't poke through (showcases #4 and #6:
 		// a cliff pillar above 40 m). The showcase uses a fixed spot instead, so runs compare: a fresh session spawns the
 		// player at a random start, and dev39's desert spawn put chain D's first station 1 m above the pad and its last
 		// base on FGCDInvalidFloor. The fixed spot is dev38's (100 m over its spawn), where every base built. The player
 		// stands on the pad from the start, so the area streams in around it.
 		const FVector Origin = bFixedSpot ? FVector(-81600.0, 217477.0, 11492.0) : Player->GetActorLocation() + FVector(0.0, 0.0, 10000.0);
-		OSDevSpawnPad(World, Origin + FVector(4000.0, 4000.0, 0.0), 22, 21);
+		// One row more on -Y than the other tests' pads (dev103): chains E, G and F moved 8 m to -Y, off the mirrored pair's spot.
+		OSDevSpawnPad(World, Origin + FVector(4000.0, 3600.0, 0.0), 22, 22);
 		if (bFixedSpot)
 		{
 			Player->TeleportTo(Origin + FVector(4000.0, 4000.0, 300.0), FRotator::ZeroRotator);
 		}
-		auto Build = [World, Plan](const FString& Piece, FOSDevAim Aim, TFunction<void(AFGBuildable*)> Store)
+		// Groups (FOSDevShowcaseOnly): bOn is the current block's group; the steps and builds added while it's off are
+		// left out. Each block below sets it. Shots keep their numbers (a left-out group's are marked bSkip).
+		const bool bGantry = Only.Gantry();
+		const bool bPair = Only.Pair();
+		const bool bUpPorts = Only.Has(TEXT("upports"));
+		const bool bVertical = Only.Has(TEXT("vertical"));
+		const bool bTrain = Only.Has(TEXT("train"));
+		bool bOn = true;
+		auto Step = [Plan, &bOn](TFunction<void(TFunction<void()>)> Added)
 		{
-			Plan->Steps.Add([World, Piece, Aim, Store](TFunction<void()> Next)
+			if (bOn)
+			{
+				Plan->Steps.Add(MoveTemp(Added));
+			}
+		};
+		auto Shot = [Plan](const bool bWanted, FOSDevShot Wanted)
+		{
+			Wanted.bSkip = !bWanted;
+			Plan->Focus.Add(Wanted);
+		};
+		auto Build = [World, &Step](const FString& Piece, FOSDevAim Aim, TFunction<void(AFGBuildable*)> Store)
+		{
+			Step([World, Piece, Aim, Store](TFunction<void()> Next)
 			{
 				TSubclassOf<UFGRecipe> Recipe = OSDevFindPieceRecipe(Piece);
 				TSubclassOf<UFGHologramBuildModeDescriptor> Mode;
@@ -1184,15 +1408,17 @@ namespace
 		// Chain A: Station, Freight, FluidBelow, Empty (gets the pieces below). Chain B, 50 m to +Y: Station, FreightBelow, Fluid.
 		const FVector ChainAt = Origin + FVector(0.0, 0.0, 60.0);
 		const FVector ChainBAt = Origin + FVector(0.0, 5000.0, 60.0);
-		Plan->Focus.Add({ ChainAt + FVector(2400.0, 0.0, 0.0) });
-		Plan->Focus.Add({ ChainBAt + FVector(1600.0, 0.0, 0.0) });
+		Shot(bGantry, { ChainAt + FVector(2400.0, 0.0, 0.0) });
+		Shot(bPair, { ChainBAt + FVector(1600.0, 0.0, 0.0) });
 		auto LastInChain = [Plan]() { return Plan->Chain.Num() > 0 ? Plan->Chain.Last() : nullptr; };
 		auto AddToChain = [Plan](AFGBuildable* Built) { Plan->Chain.Add(Built); };
+		bOn = bGantry;
 		Build(TEXT("Station"), OSDevPointAimAt(ChainAt), AddToChain);
 		for (const TCHAR* Next : { TEXT("Freight"), TEXT("FluidBelow"), TEXT("Empty") })
 		{
 			Build(Next, OSDevAfterAim(LastInChain), AddToChain);
 		}
+		bOn = bPair;
 		TSharedRef<TArray<AFGBuildable*>> ChainB = MakeShared<TArray<AFGBuildable*>>();
 		auto LastInChainB = [ChainB]() { return ChainB->Num() > 0 ? ChainB->Last() : nullptr; };
 		auto AddToChainB = [ChainB](AFGBuildable* Built) { ChainB->Add(Built); };
@@ -1208,10 +1434,10 @@ namespace
 		// bases are built with the menu recipe and the build mode, as a player builds them.
 		const FVector ChainCAt = Origin + FVector(0.0, 7800.0, 60.0);
 		const FVector ChainDAt = Origin + FVector(0.0, 10600.0, 60.0);
-		auto BuildChain = [&Build](const FVector& At, std::initializer_list<const TCHAR*> Bases)
+		auto BuildChain = [&Build](FOSDevAim HeadAim, std::initializer_list<const TCHAR*> Bases, const TCHAR* Head = TEXT("Station"))
 		{
 			TSharedRef<TArray<AFGBuildable*>> Chain = MakeShared<TArray<AFGBuildable*>>();
-			Build(TEXT("Station"), OSDevPointAimAt(At), [Chain](AFGBuildable* Built) { Chain->Add(Built); });
+			Build(Head, MoveTemp(HeadAim), [Chain](AFGBuildable* Built) { Chain->Add(Built); });
 			for (const TCHAR* Next : Bases)
 			{
 				Build(Next, OSDevAfterAim([Chain]() { return Chain->Num() > 0 ? Chain->Last() : nullptr; }),
@@ -1219,9 +1445,62 @@ namespace
 			}
 			return Chain;
 		};
-		TSharedRef<TArray<AFGBuildable*>> ChainC = BuildChain(ChainCAt,
+		bOn = bUpPorts;
+		TSharedRef<TArray<AFGBuildable*>> ChainC = BuildChain(OSDevPointAimAt(ChainCAt),
 			{ TEXT("FreightUp"), TEXT("FreightInUp"), TEXT("FreightOutUp"), TEXT("FluidUp"), TEXT("FluidInUp"), TEXT("FluidOutUp") });
-		TSharedRef<TArray<AFGBuildable*>> ChainD = BuildChain(ChainDAt,
+		// Chain E: the over/under spike (8 m bases): a station, then freight and fluid bases over and under the track. On
+		// the pad's -Y side, clear of chain A and its lone mirrored station (X 7200..8800, Y -1500).
+		bOn = bVertical;
+		// Y -4600 (was -3800 to dev103): chain F, two lanes to +Y, then ended at Y -1800, inside the clearance of the mirrored
+		// station behind chain A's (its deck reaches Y -1910, or -2010 when chain A snaps 1 m lower): FGCDEncroachingClearance,
+		// so PAIR behind a gantry and BEAMEND Station failed in full runs and passed in the pair-only run.
+		const FVector ChainEAt = Origin + FVector(-1600.0, -4600.0, 60.0);
+		TSharedRef<TArray<AFGBuildable*>> ChainE = BuildChain(OSDevPointAimAt(ChainEAt),
+			{ TEXT("FreightOver"), TEXT("FreightUnder"), TEXT("FluidOver"), TEXT("FluidUnder") });
+		// Chain G: the frame-only under-track station and empty base and the under-track side-port bases, 8 m beside
+		// chain E (side by side at the 8 m pitch), starting level with E's FreightUnder. The build gun stands 12 m to -Y,
+		// so its aim crosses chain E low: over E's under bases and under E's over-track boxes. Side ports face +Y, away
+		// from E (into chain F's lane: only a placement test). Chain F: the over-track ones, 8 m beside G (over next to
+		// under), X -800..5600: clear of chain A's lone mirrored station (X 7200..8800, deck to Y -2814) and inside the
+		// pad (its X ends at +128 m: dev73 put F at X 96..160 m and its last base found no floor).
+		// Each head is aimed 8 m to +Y of the base actually built beside it, from nearly above: dev74 aimed G at a fixed
+		// pad point from 12 m out and 3 m up, the grazing ray hit 1.2 m long, G snapped to 9 m from E, and F (aimed 8 m
+		// from G's planned line) then overlapped G's lane on every try.
+		auto BesideAim = [](TFunction<AFGBuildable*()> Neighbour)
+		{
+			return FOSDevAim([Neighbour](FOSDevTarget& Out)
+			{
+				AFGBuildable* Base = Neighbour();
+				if (!Base)
+				{
+					return false;
+				}
+				Out.Point = Base->GetActorLocation() + FVector(0.0, OpenStations::PairTrackPitch, 10.0);
+				Out.Approach = FVector(0.0, -1.0, 0.0);
+				Out.bFromAbove = true;
+				Out.AboveHeight = OpenStations::OverFrameTop + 420.0;  // capsule bottom ~2 m over the over-track lane's top
+				return true;
+			});
+		};
+		TSharedRef<TArray<AFGBuildable*>> ChainG = BuildChain(BesideAim([ChainE]() { return ChainE->IsValidIndex(1) ? (*ChainE)[1] : nullptr; }),
+			{ TEXT("EmptyUnder"), TEXT("FreightUnderSide"), TEXT("FluidUnderSide") }, TEXT("StationUnder"));
+		TSharedRef<TArray<AFGBuildable*>> ChainF = BuildChain(BesideAim([ChainG]() { return ChainG->IsValidIndex(0) ? (*ChainG)[0] : nullptr; }),
+			{ TEXT("EmptyOver"), TEXT("FreightOverSide"), TEXT("FluidOverSide") }, TEXT("StationOver"));
+		// Side by side: report each G/F head's distance from its neighbour (8 m expected; the lanes leave 10 cm).
+		Step([ChainE, ChainG, ChainF](TFunction<void()> Next)
+		{
+			auto Pitch = [](const TCHAR* Label, AFGBuildable* A, AFGBuildable* B)
+			{
+				OSDevReport(*GLog, A && B ? FString::Printf(TEXT("PITCH %s: %.0f cm (X offset %.0f)"), Label,
+					B->GetActorLocation().Y - A->GetActorLocation().Y, B->GetActorLocation().X - A->GetActorLocation().X)
+					: FString::Printf(TEXT("PITCH %s: FAIL (not built)"), Label));
+			};
+			Pitch(TEXT("E->G"), ChainE->IsValidIndex(1) ? (*ChainE)[1] : nullptr, ChainG->IsValidIndex(0) ? (*ChainG)[0] : nullptr);
+			Pitch(TEXT("G->F"), ChainG->IsValidIndex(0) ? (*ChainG)[0] : nullptr, ChainF->IsValidIndex(0) ? (*ChainF)[0] : nullptr);
+			Next();
+		});
+		bOn = bTrain;
+		TSharedRef<TArray<AFGBuildable*>> ChainD = BuildChain(OSDevPointAimAt(ChainDAt),
 			{ TEXT("FreightIn"), TEXT("FreightInBelow"), TEXT("FreightOut"), TEXT("FreightOutBelow"), TEXT("FluidIn"), TEXT("FluidInBelow") });
 		// Crane gantries on chain D's FreightOut (freight unloading) and FluidIn (fluid loading): the train test checks their
 		// cranes; the other bases keep the side loader.
@@ -1232,7 +1511,7 @@ namespace
 				UOSAttach_BaseGantrySlot::StaticClass(), 0), Ignore);
 		}
 		// The train test (after the day shots) runs a train on chain D: loading-only and unloading-only, freight and fluid.
-		Plan->Steps.Add([ChainD](TFunction<void()> Next)
+		Step([ChainD](TFunction<void()> Next)
 		{
 			GOSDevTrainChain.Reset();
 			for (AFGBuildable* Base : *ChainD)
@@ -1242,7 +1521,8 @@ namespace
 			Next();
 		});
 		// Bases with ports above take no gantry (no slot; verify_assets checks the classes): the up ports are checked bare.
-		Plan->Steps.Add([World](TFunction<void()> Next)
+		bOn = bUpPorts;
+		Step([World](TFunction<void()> Next)
 		{
 			OSDevCheckUpPorts(World, *GLog);
 			Next();
@@ -1250,7 +1530,7 @@ namespace
 		// Build gun sampling (middle click) of a loading-only base, through the real input path: aim at its deck, press and
 		// release the sample input. The menu recipe and the loading-only mode should be selected (OSLayoutModes.cpp).
 		// dev29 called AFGBuildGun::OnActorSampled instead: our hook ran, but the recipe stayed the gantry's.
-		Plan->Steps.Add([World, ChainC](TFunction<void()> Next)
+		Step([World, ChainC](TFunction<void()> Next)
 		{
 			APlayerController* C = World->GetFirstPlayerController();
 			AFGCharacterPlayer* P = C ? Cast<AFGCharacterPlayer>(C->GetPawn()) : nullptr;
@@ -1290,9 +1570,10 @@ namespace
 				}), 0.6f, false);
 			}), 0.6f, false);
 		});
-		Plan->Focus.Add({ ChainCAt + FVector(4000.0, 1300.0, 900.0), FVector(-2500.0, 4500.0, 2500.0) });
-		Plan->Focus.Add({ ChainCAt + FVector(1600.0, 1200.0, 1200.0), FVector(-1200.0, 2400.0, 1400.0) });
+		Shot(bUpPorts, { ChainCAt + FVector(4000.0, 1300.0, 900.0), FVector(-2500.0, 4500.0, 2500.0) });
+		Shot(bUpPorts, { ChainCAt + FVector(1600.0, 1200.0, 1200.0), FVector(-1200.0, 2400.0, 1400.0) });
 		// Pieces on the chain: a gantry on the +Y slot of every base, a walkway on the first.
+		bOn = bGantry;
 		const TCHAR* GantryStyles[] = { TEXT("Gantry_Station"), TEXT("Gantry_Freight"), TEXT("Gantry_Fluid"), TEXT("Gantry_Freight") };
 		for (int32 ChainIndex = 0; ChainIndex < 4; ++ChainIndex)
 		{
@@ -1304,13 +1585,14 @@ namespace
 		// Modular Stations' pair layout), built AFTER chain A's station got its gantry: the mod must add the matching gantry
 		// on it by itself, for free. The player gets one gantry's cost first, so a charge would
 		// show; the check wants the count unchanged.
+		bOn = bPair;
 		TSharedRef<AFGBuildable*> Mirrored = MakeShared<AFGBuildable*>(nullptr);
 		TSharedRef<AFGBuildable*> Lone = MakeShared<AFGBuildable*>(nullptr);
 		TSharedRef<int32> BeamsBefore = MakeShared<int32>(0);
 		const TSubclassOf<UFGItemDescriptor> SteelBeam = LoadClass<UFGItemDescriptor>(nullptr, TEXT("/Game/FactoryGame/Resource/Parts/SteelPlate/Desc_SteelPlate.Desc_SteelPlate_C"));
-		auto GiveGantryCost = [Plan, World, BeamsBefore, SteelBeam](const TCHAR* Piece)
+		auto GiveGantryCost = [&Step, World, BeamsBefore, SteelBeam](const TCHAR* Piece)
 		{
-			Plan->Steps.Add([World, BeamsBefore, SteelBeam, Piece](TFunction<void()> Next)
+			Step([World, BeamsBefore, SteelBeam, Piece](TFunction<void()> Next)
 			{
 				OSDevSetPieceCost(World, Piece, true);
 				*BeamsBefore = OSDevPlayerItems(World, SteelBeam);
@@ -1318,9 +1600,9 @@ namespace
 			});
 		};
 		// Checked 2.5 s later: the pair is completed 1 s after a build.
-		auto CheckPair = [Plan, World, BeamsBefore](const TCHAR* Label, TFunction<AFGBuildable*()> Base, const TCHAR* WantedClass)
+		auto CheckPair = [&Step, World, BeamsBefore](const TCHAR* Label, TFunction<AFGBuildable*()> Base, const TCHAR* WantedClass)
 		{
-			Plan->Steps.Add([World, BeamsBefore, Label, Base, WantedClass](TFunction<void()> Next)
+			Step([World, BeamsBefore, Label, Base, WantedClass](TFunction<void()> Next)
 			{
 				FTimerHandle Handle;
 				World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [World, BeamsBefore, Label, Base, WantedClass, Next]()
@@ -1343,12 +1625,17 @@ namespace
 			}
 			// Aim at the station's own deck, as a player would: the back-to-back snap puts the mirrored one 8 m behind
 			// its track (the pad-aimed placements drifted to 10 m and 6 m in showcases #11 and #12).
-			Out.Point = Plan->Chain[0]->GetActorTransform().TransformPosition(FVector(0.0, 700.0, 101.0));
+			// Off the deck's middle and from above its -X end (OSDevPairAimFromAbove): the default stand, 12 m to -Y,
+			// is where the new station goes (FGCDEncroachingPlayer on try 0 in every run), and the other stands looked
+			// through or past chain A's gantry tower at deck X 0 (AIM MISS on the gantry: the PAIR/B2B/BEAMEND fails
+			// of dev76-dev93).
+			Out.Point = Plan->Chain[0]->GetActorTransform().TransformPosition(FVector(-400.0, 600.0, 101.0));
 			Out.Expected = Plan->Chain[0];
+			OSDevPairAimFromAbove(Out, Plan->Chain[0]);
 			return true;
 		}, [Mirrored](AFGBuildable* Built) { *Mirrored = Built; });
 		CheckPair(TEXT("base built behind a gantry"), [Mirrored]() { return *Mirrored; }, TEXT("Build_OS_Gantry_Station_C"));
-		Plan->Focus.Add({ ChainAt });
+		Shot(bPair, { ChainAt });
 		// Same-handed back to back: a plain station aimed at chain B's station's deck goes 8 m
 		// behind its track, turned around. Then a gantry on chain B's station: the mod adds the matching one behind.
 		TSharedRef<AFGBuildable*> Behind = MakeShared<AFGBuildable*>(nullptr);
@@ -1358,11 +1645,14 @@ namespace
 			{
 				return false;
 			}
-			Out.Point = (*ChainB)[0]->GetActorTransform().TransformPosition(FVector(0.0, 600.0, 101.0));
+			// Inside the same-hand snap's window (deck Y <= 700, |X| <= 600: OSBaseHooks), from above (as above: the
+			// default stand encroached, and the -X retry's grazing hit chained the station at the end instead).
+			Out.Point = (*ChainB)[0]->GetActorTransform().TransformPosition(FVector(-400.0, 600.0, 101.0));
 			Out.Expected = (*ChainB)[0];
+			OSDevPairAimFromAbove(Out, (*ChainB)[0]);
 			return true;
 		}, [Behind](AFGBuildable* Built) { *Behind = Built; });
-		Plan->Steps.Add([ChainB, Behind](TFunction<void()> Next)
+		Step([ChainB, Behind](TFunction<void()> Next)
 		{
 			const AFGBuildable* Target = ChainB->IsValidIndex(0) ? (*ChainB)[0] : nullptr;
 			const AFGBuildable* Made = *Behind;
@@ -1383,7 +1673,7 @@ namespace
 		GiveGantryCost(TEXT("Gantry_Freight"));
 		Build(TEXT("Gantry_Freight"), OSDevSlotAim([ChainB]() { return ChainB->IsValidIndex(0) ? (*ChainB)[0] : nullptr; }, UOSAttach_BaseGantrySlot::StaticClass(), 0), Ignore);
 		CheckPair(TEXT("gantry built in front of a base"), [Behind]() { return *Behind; }, TEXT("Build_OS_Gantry_Freight_C"));
-		Plan->Focus.Add({ ChainBAt + FVector(0.0, -400.0, 1850.0), FVector(-2500.0, -3500.0, 1200.0) });
+		Shot(bPair, { ChainBAt + FVector(0.0, -400.0, 1850.0), FVector(-2500.0, -3500.0, 1200.0) });
 		// No steel: a station back to back with the lone mirrored one, then a gantry on the lone one with no extra steel in
 		// the inventory (the build itself uses up what the test gives for it): the partner is free, so it's built anyway.
 		TSharedRef<AFGBuildable*> LoneBehind = MakeShared<AFGBuildable*>(nullptr);
@@ -1397,7 +1687,7 @@ namespace
 			Out.Expected = *Lone;
 			return true;
 		}, [LoneBehind](AFGBuildable* Built) { *LoneBehind = Built; });
-		Plan->Steps.Add([World, BeamsBefore, SteelBeam](TFunction<void()> Next)
+		Step([World, BeamsBefore, SteelBeam](TFunction<void()> Next)
 		{
 			OSDevSetPieceCost(World, TEXT("Gantry_Station"), false);
 			*BeamsBefore = OSDevPlayerItems(World, SteelBeam);
@@ -1406,7 +1696,8 @@ namespace
 		Build(TEXT("Gantry_Station"), OSDevSlotAim([Lone]() { return *Lone; }, UOSAttach_BaseGantrySlot::StaticClass(), 0), Ignore);
 		CheckPair(TEXT("builder has no steel"), [LoneBehind]() { return *LoneBehind; }, TEXT("Build_OS_Gantry_Station_C"));
 		// Rename chain A's station: the vanilla name text must stay hidden after a rename too (it came back in #11/#12).
-		Plan->Steps.Add([Plan](TFunction<void()> Next)
+		bOn = bGantry;
+		Step([Plan](TFunction<void()> Next)
 		{
 			AFGBuildableRailroadStation* Station = Plan->Chain.IsValidIndex(0) ? Cast<AFGBuildableRailroadStation>(Plan->Chain[0]) : nullptr;
 			if (AFGTrainStationIdentifier* Identifier = Station ? Station->GetStationIdentifier() : nullptr)
@@ -1426,11 +1717,11 @@ namespace
 		Build(TEXT("Span_Freight"), OSDevSlotAim(GantryAt(1), UOSAttach_GantryMiddleSlot::StaticClass(), 0), Ignore);
 		Build(TEXT("Span_Fluid"), OSDevSlotAim(GantryAt(3), UOSAttach_GantryMiddleSlot::StaticClass(), 0), Ignore);
 		// Climb chain A's walkway's ladder (station kit): from the deck (Z ~100) to its catwalk (floor top ~790).
-		Plan->Steps.Add([World, Walkway](TFunction<void()> Next) { OSDevClimbTest(World, *Walkway, 550.0, 6.0f, Next); });
+		Step([World, Walkway](TFunction<void()> Next) { OSDevClimbTest(World, *Walkway, 550.0, 6.0f, Next); });
 		// A walkway on chain A's freight gantry (a crane gantry on a freight base): the narrow catwalk, kit set OSKit_K.
 		TSharedRef<AFGBuildable*> CraneWalkway = MakeShared<AFGBuildable*>(nullptr);
 		Build(TEXT("Walkway"), OSDevSlotAim(GantryAt(1), UOSAttach_GantryTopSlot::StaticClass(), 0), [CraneWalkway](AFGBuildable* Built) { *CraneWalkway = Built; });
-		Plan->Steps.Add([CraneWalkway](TFunction<void()> Next)
+		Step([CraneWalkway](TFunction<void()> Next)
 		{
 			const AOSStationPiece* Piece = Cast<AOSStationPiece>(*CraneWalkway);
 			const FName Kit = Piece ? Piece->GetAppliedKitTag() : NAME_None;
@@ -1439,11 +1730,12 @@ namespace
 			Next();
 		});
 		// Climb the narrow catwalk's ladder from the ground behind the base, up its back wall to the floor (base Z 1400).
-		Plan->Steps.Add([World, CraneWalkway](TFunction<void()> Next) { OSDevClimbTest(World, *CraneWalkway, 1150.0, 10.0f, Next); });
+		Step([World, CraneWalkway](TFunction<void()> Next) { OSDevClimbTest(World, *CraneWalkway, 1150.0, 10.0f, Next); });
 		// Beam ends: hidden where a partner's beam meets (chain A's station) or a span continues it (freight, empty), shown on
 		// the lone fluid gantry only. The lone mirrored station's meets its free partner now (when partners were charged, the partner
 		// wasn't built when the player had no steel, and its beam end showed).
-		Plan->Steps.Add([World, Plan, Lone](TFunction<void()> Next)
+		bOn = bPair;
+		Step([World, Plan, Lone](TFunction<void()> Next)
 		{
 			FTimerHandle Handle;
 			World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [World, Plan, Lone, Next]()
@@ -1469,32 +1761,39 @@ namespace
 			}), 1.0f, false);
 		});
 		// Paint on the add-on pieces (they share their cut meshes' vanilla materials with the decks).
-		Plan->Steps.Add([Plan, Walkway](TFunction<void()> Next)
+		bOn = bGantry;
+		Step([Plan, Walkway](TFunction<void()> Next)
 		{
 			OSDevPaint(Plan->Gantries.IsValidIndex(1) ? Plan->Gantries[1] : nullptr, TEXT("SwatchDesc_Slot5"));
 			OSDevPaint(*Walkway, TEXT("SwatchDesc_Slot7"));
 			Next();
 		});
 		// Paint check: chain A's station and freight base in two different swatches (the decks are cut at runtime).
-		Plan->Steps.Add([Plan](TFunction<void()> Next)
+		Step([Plan](TFunction<void()> Next)
 		{
 			OSDevPaint(Plan->Chain.IsValidIndex(0) ? Plan->Chain[0] : nullptr, TEXT("SwatchDesc_Slot3"));
 			OSDevPaint(Plan->Chain.IsValidIndex(1) ? Plan->Chain[1] : nullptr, TEXT("SwatchDesc_Slot9"));
 			Next();
 		});
 		// Close-ups of the runtime-cut decks: station, freight, fluid (chain A), and the lone mirrored station.
-		Plan->Focus.Add({ ChainAt + FVector(0.0, 700.0, 100.0), FVector(-900.0, -1600.0, 900.0) });
-		Plan->Focus.Add({ ChainAt + FVector(1600.0, 700.0, 300.0), FVector(-900.0, -2000.0, 1200.0) });
-		Plan->Focus.Add({ ChainAt + FVector(3200.0, 700.0, 300.0), FVector(-900.0, -2000.0, 1200.0) });
-		Plan->Focus.Add({ ChainAt + FVector(8000.0, -1500.0, 100.0), FVector(-900.0, 1600.0, 900.0) });
+		Shot(bGantry, { ChainAt + FVector(0.0, 700.0, 100.0), FVector(-900.0, -1600.0, 900.0) });
+		Shot(bGantry, { ChainAt + FVector(1600.0, 700.0, 300.0), FVector(-900.0, -2000.0, 1200.0) });
+		Shot(bGantry, { ChainAt + FVector(3200.0, 700.0, 300.0), FVector(-900.0, -2000.0, 1200.0) });
+		Shot(bPair, { ChainAt + FVector(8000.0, -1500.0, 100.0), FVector(-900.0, 1600.0, 900.0) });
 		// The middle pieces from the track side (behind the row, -Y) and from above: gantry tips, spans and the beam end at
 		// one height across station and cargo bases, and the lone pair with its beam end.
-		Plan->Focus.Add({ ChainAt + FVector(3200.0, -800.0, 1850.0), FVector(-2500.0, -4000.0, 600.0) });
-		Plan->Focus.Add({ ChainAt + FVector(2400.0, 0.0, 1850.0), FVector(-1500.0, -1500.0, 4500.0) });
-		Plan->Focus.Add({ ChainAt + FVector(8000.0, -1900.0, 1500.0), FVector(-2500.0, 3500.0, 1500.0) });
+		Shot(bGantry, { ChainAt + FVector(3200.0, -800.0, 1850.0), FVector(-2500.0, -4000.0, 600.0) });
+		Shot(bGantry, { ChainAt + FVector(2400.0, 0.0, 1850.0), FVector(-1500.0, -1500.0, 4500.0) });
+		Shot(bPair, { ChainAt + FVector(8000.0, -1900.0, 1500.0), FVector(-2500.0, 3500.0, 1500.0) });
 		// From behind chain A's freight base: the ladder up its back wall to the narrow catwalk (last, so the others keep
 		// their numbers).
-		Plan->Focus.Add({ ChainAt + FVector(1260.0, 1320.0, 700.0), FVector(1000.0, 1900.0, 400.0) });
+		Shot(bGantry, { ChainAt + FVector(1260.0, 1320.0, 700.0), FVector(1000.0, 1900.0, 400.0) });
+		// Chain E (over/under spike), from across its track: shot 14.
+		Shot(bVertical, { Origin + FVector(2400.0, -4600.0, 500.0), FVector(-2600.0, -3200.0, 1600.0) });
+		// Chains E, G and F side by side (8 m apart), from high up on the -Y side: shot 15. Chain F (over-track frame-only
+		// bases and side ports) from above its +Y side (the ports' side), over chain A's gantries: shot 16.
+		Shot(bVertical, { Origin + FVector(2400.0, -3800.0, 0.0), FVector(-1800.0, -2600.0, 3200.0) });
+		Shot(bVertical, { Origin + FVector(2400.0, -3000.0, 700.0), FVector(-1800.0, 2000.0, 3000.0) });
 		OSDevRunPlan(World, Plan);
 	}
 
@@ -1575,6 +1874,11 @@ namespace
 		if (!Controller || !Controller->IsLocalController() || Index >= Focus.Num())
 		{
 			Done();
+			return;
+		}
+		if (Focus[Index].bSkip)
+		{
+			OSDevShoot(World, Focus, Directory, Index + 1, Done, Prefix, Settle);
 			return;
 		}
 		if (AFGCharacterPlayer* Player = Cast<AFGCharacterPlayer>(Controller->GetPawn()); Player && Player->IsBuildGunEquipped())
@@ -1997,11 +2301,14 @@ namespace
 				++CraneChecked;
 				continue;
 			}
-			const bool bPass = Slide && Stats.Cycles >= 1 && Stats.EndMismatches == 0 && Stats.CutShort == 0 && Stats.bLoader && Stats.bCarCopy
+			// The over-track hoist lifts straight up, clear of the car's stakes: no car copy.
+			const bool bHoist = Slide && Slide->GetKind() == EOSCargoLoaderKind::Over;
+			const bool bPass = Slide && Stats.Cycles >= 1 && Stats.EndMismatches == 0 && Stats.CutShort == 0 && Stats.bLoader && (Stats.bCarCopy || bHoist)
 				&& (bLoading ? (Stats.SlidesOut >= 1 && Stats.SlidesIn == 0) : (Stats.SlidesIn >= 1 && Stats.SlidesOut == 0));
-			OSDevReport(*GLog, FString::Printf(TEXT("SLIDE %s %s: %s, %d cycle(s), in %d, out %d, end mismatches %d, cut short %d, loader %d, car copy %d%s"), *Cargo->GetClass()->GetName(),
+			OSDevReport(*GLog, FString::Printf(TEXT("SLIDE %s %s: %s, %d cycle(s), in %d, out %d, end mismatches %d, cut short %d, loader %d, car copy %d%s%s"), *Cargo->GetClass()->GetName(),
 				bPass ? TEXT("PASS") : TEXT("FAIL"), bLoading ? TEXT("full load") : TEXT("full unload"), Stats.Cycles, Stats.SlidesIn, Stats.SlidesOut,
-				Stats.EndMismatches, Stats.CutShort, Stats.bLoader ? 1 : 0, Stats.bCarCopy ? 1 : 0, Slide ? TEXT("") : TEXT(" (no slide component)")));
+				Stats.EndMismatches, Stats.CutShort, Stats.bLoader ? 1 : 0, Stats.bCarCopy ? 1 : 0, bHoist ? TEXT(" (hoist)") : TEXT(""),
+				Slide ? TEXT("") : TEXT(" (no slide component)")));
 			SlidePassed += bPass ? 1 : 0;
 			++SlideChecked;
 		}
@@ -2205,11 +2512,19 @@ namespace
 		// to the coupler before them.
 		const FVector Track = Base->GetActorLocation() + FVector(0.0, 0.0, 136.0) + (Index == 0 ? Base->GetActorForwardVector() * 100.0 : FVector::ZeroVector);
 		const int32 ExtraScroll = Job->ExtraScroll;
-		FOSDevAim Aim = [Track, Base, ExtraScroll](FOSDevTarget& Out)
+		// Over-track bases: from above, the ray meets the raised box (Z 966..1599) first (dev77 film: every car's aim hit
+		// it, the hologram stayed at the locomotive). Aim from beside the lane instead, as a player would: 6 m out on -Y
+		// (the side ports are on +Y), 6 m up; the ray crosses the lane's edge at ~4.7 m, under the box, between the posts.
+		const OpenStations::FBaseFootprint* Footprint = OpenStations::BaseHooks::FindFootprint(Base->GetClass());
+		const bool bUnderBox = Footprint && Footprint->Placement == OpenStations::EOSBasePlacement::Over;
+		FOSDevAim Aim = [Track, Base, ExtraScroll, bUnderBox](FOSDevTarget& Out)
 		{
 			Out.Point = Track;
-			Out.Approach = Base->GetActorForwardVector();  // stand on the +X side, looking back along the track
+			// Stand on the +X side, looking back along the track; under an over-track box, on the -Y side.
+			Out.Approach = bUnderBox ? -Base->GetActorRightVector() : Base->GetActorForwardVector();
 			Out.bFromAbove = true;
+			Out.AboveHeight = bUnderBox ? 600.0 : Out.AboveHeight;
+			Out.AboveOut = bUnderBox ? 600.0 : Out.AboveOut;
 			Out.ExtraScroll = ExtraScroll;
 			return true;
 		};
@@ -2417,6 +2732,46 @@ namespace
 	}
 
 	/**
+	 * PORTHOLES: really dismantles one base that has port holes (the DISMANTLE check above only lists children) and
+	 * checks its holes are gone 2 s later (AOSPortHole destroys itself with its station). Runs after the save, so the
+	 * saved showcase world keeps the base.
+	 */
+	void OSDevPortHoleDismantleCheck(UWorld* World, TFunction<void()> Done)
+	{
+		AActor* Station = nullptr;
+		TArray<TWeakObjectPtr<AOSPortHole>> Holes;
+		for (TActorIterator<AOSPortHole> It(World); It; ++It)
+		{
+			AActor* Owner = It->GetPort() ? It->GetPort()->GetOwner() : nullptr;
+			Station = Station ? Station : Owner;
+			if (Owner && Owner == Station)
+			{
+				Holes.Add(*It);
+			}
+		}
+		if (!Station || Holes.Num() == 0)
+		{
+			OSDevReport(*GLog, TEXT("PORTHOLES dismantle FAIL: no base with port holes found"));
+			Done();
+			return;
+		}
+		const FString Name = Station->GetName();
+		IFGDismantleInterface::Execute_Dismantle(Station);
+		FTimerHandle Unused;
+		World->GetTimerManager().SetTimer(Unused, FTimerDelegate::CreateLambda([World, Holes, Name, Done]()
+		{
+			int32 Left = 0;
+			for (const TWeakObjectPtr<AOSPortHole>& Hole : Holes)
+			{
+				Left += Hole.IsValid() && !Hole->IsActorBeingDestroyed() ? 1 : 0;
+			}
+			OSDevReport(*GLog, FString::Printf(TEXT("PORTHOLES dismantle %s: %s had %d hole(s), %d left 2 s after dismantling it"),
+				Left == 0 ? TEXT("PASS") : TEXT("FAIL"), *Name, Holes.Num(), Left));
+			Done();
+		}), 2.0f, false);
+	}
+
+	/**
 	 * PARTS: every visible primitive of one base per class (ours), with its box in base space and whether the player's
 	 * capsule collides with it. Finds visible parts with no collision, which players walk into (as on the
 	 * inner and outer sides of freight and fluid bases).
@@ -2494,8 +2849,10 @@ namespace
 					Outline->HideOutline(Base);
 				};
 				Look();
+				// Over/under bases have no deck: their frame's first rail stands in for it.
+				const bool bBodyLit = Lit.Contains(TEXT("Deck")) || Lit.Contains(TEXT("FrameRail0"));
 				OSDevReport(*GLog, FString::Printf(TEXT("PARTS %s outline: %s, lit: %s; hidden parts drawn: %s"), *Base->GetClass()->GetName(),
-					!bState ? TEXT("FAIL (no outline state)") : HiddenDrawn.Num() > 0 ? TEXT("FAIL (hidden parts)") : !Lit.Contains(TEXT("Deck")) ? TEXT("FAIL (deck not lit)") : TEXT("OK"),
+					!bState ? TEXT("FAIL (no outline state)") : HiddenDrawn.Num() > 0 ? TEXT("FAIL (hidden parts)") : !bBodyLit ? TEXT("FAIL (deck/frame not lit)") : TEXT("OK"),
 					*FString::Join(Lit, TEXT(", ")), *FString::Join(HiddenDrawn, TEXT(", "))));
 
 				static const FName OutlineIgnore(TEXT("OutlineIgnore"));
@@ -2574,17 +2931,19 @@ namespace
 		}
 		OSDevReport(*GLog, FString::Printf(TEXT("Showcase: starting with %d player(s) (%d wanted)"), Have, Wanted));
 		FOutputDevice& Ar = *GLog;
+		const FOSDevShowcaseOnly Only = FOSDevShowcaseOnly::FromCommandLine(Ar);
+		OSDevReport(Ar, FString::Printf(TEXT("SHOWCASE GROUPS: %s"), *Only.Describe()));
 		OSDevReport(Ar, TEXT("Showcase: unlocking vanilla trains"));
 		OSDevUnlockTrains(World, Ar);
 		FTimerHandle Handle;
-		World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [World]()
+		World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [World, Only]()
 		{
 			OSDevStatus(World, *GLog); // Unlocks should have been granted by now (next-tick grant after the recipe broadcast).
-			OSDevPlaceAll(World, [World](const TArray<FOSDevShot>& Focus)
+			OSDevPlaceAll(World, [World, Only](const TArray<FOSDevShot>& Focus)
 			{
 				// Let the new pieces resolve their links (next tick) before the status dump.
 				FTimerHandle After;
-				World->GetTimerManager().SetTimer(After, FTimerDelegate::CreateWeakLambda(World, [World, Focus]()
+				World->GetTimerManager().SetTimer(After, FTimerDelegate::CreateWeakLambda(World, [World, Focus, Only]()
 				{
 					OSDevStatus(World, *GLog);
 					if (Focus.Num() > 0)
@@ -2596,23 +2955,59 @@ namespace
 					{
 						Directory = FPaths::ProjectSavedDir() / TEXT("OpenStations");
 					}
-					OSDevShoot(World, Focus, Directory, 0, [World, Focus, Directory]()
+					// Left-out stages: their shots are skipped (OSDevShoot with no shots left calls Done at once).
+					TArray<FOSDevShot> Shots = Focus;
+					for (FOSDevShot& Shot : Shots)
 					{
-						OSDevDismantleCheck(World);
-						OSDevPartsCheck(World);
-						OSDevTrainTest(World, [World, Focus, Directory]()
+						Shot.bSkip |= !Only.Stage(TEXT("shots"));
+					}
+					OSDevShoot(World, Shots, Directory, 0, [World, Focus, Directory, Only]()
+					{
+						if (Only.Stage(TEXT("dismantle")))
 						{
-							OSDevLightsTest(World, Focus, Directory, [World]()
+							OSDevDismantleCheck(World);
+						}
+						if (Only.Stage(TEXT("parts")))
+						{
+							OSDevPartsCheck(World);
+						}
+						auto Lights = [World, Focus, Directory, Only]()
+						{
+							auto Finish = [World, Only]()
 							{
-								OSDevSaveIfAsked(World, []()
+								OSDevSaveIfAsked(World, [World, Only]()
 								{
-									UE_LOG(LogOpenStations, Log, TEXT("OPENSTATIONS SHOWCASE DONE"));
+									auto Announce = []() { UE_LOG(LogOpenStations, Log, TEXT("OPENSTATIONS SHOWCASE DONE")); };
+									if (Only.Stage(TEXT("dismantle")))
+									{
+										OSDevPortHoleDismantleCheck(World, Announce);
+									}
+									else
+									{
+										Announce();
+									}
 								});
-							});
-						});
+							};
+							if (Only.Stage(TEXT("lights")))
+							{
+								OSDevLightsTest(World, Focus, Directory, Finish);
+							}
+							else
+							{
+								Finish();
+							}
+						};
+						if (Only.Has(TEXT("train")))
+						{
+							OSDevTrainTest(World, Lights);
+						}
+						else
+						{
+							Lights();
+						}
 					});
 				}), 3.0f, false);
-			}, true);
+			}, true, Only);
 		}), 3.0f, false);
 	}
 
@@ -2695,7 +3090,123 @@ namespace
 		}));
 	}
 
-	/** A steady view of one cargo base from over the far side of its track: the box with its shutter, the car, its stakes. */
+	/**
+	 * Takes away the pad's foundations whose centre Inside() accepts, actors and lightweight instances alike (the pad's
+	 * are lightweight by the time anything is built: spawned as actors, then migrated to the lightweight buildable
+	 * subsystem; dev80 found none as actors). Sets TileZ to a removed tile's height.
+	 */
+	void OSDevRemovePadTiles(UWorld* World, TFunctionRef<bool(const FVector&)> Inside, TOptional<double>& TileZ, int32& OutActors, int32& OutLight)
+	{
+		OutActors = OutLight = 0;
+		UClass* Foundation = LoadClass<AFGBuildable>(nullptr, TEXT("/Game/FactoryGame/Buildable/Building/Foundation/Build_Foundation_8x1_01.Build_Foundation_8x1_01_C"));
+		if (!Foundation)
+		{
+			return;
+		}
+		TArray<AActor*> Over;
+		for (TActorIterator<AFGBuildable> It(World); It; ++It)
+		{
+			if (It->GetClass() == Foundation && Inside(It->GetActorLocation()))
+			{
+				Over.Add(*It);
+				TileZ = It->GetActorLocation().Z;
+			}
+		}
+		for (AActor* Tile : Over)
+		{
+			Tile->Destroy();
+		}
+		OutActors = Over.Num();
+		// Lightweight ones: removed by index; the subsystem keeps removed slots (mBuildableClassToEmptyIndices), so the
+		// indices found first stay valid. A slot without instance handles is an empty one.
+		if (AFGLightweightBuildableSubsystem* Lightweights = AFGLightweightBuildableSubsystem::Get(World))
+		{
+			TArray<int32> OverLight;
+			if (const TArray<FRuntimeBuildableInstanceData>* Instances = Lightweights->GetAllLightweightBuildableInstances().Find(Foundation))
+			{
+				for (int32 Index = 0; Index < Instances->Num(); ++Index)
+				{
+					const FRuntimeBuildableInstanceData& Instance = (*Instances)[Index];
+					if (Instance.Handles.Num() > 0 && Inside(Instance.Transform.GetLocation()))
+					{
+						OverLight.Add(Index);
+						TileZ = Instance.Transform.GetLocation().Z;
+					}
+				}
+			}
+			for (const int32 Index : OverLight)
+			{
+				Lightweights->RemoveByInstanceIndex(Foundation, Index);
+			}
+			OutLight = OverLight.Num();
+		}
+	}
+
+	/**
+	 * The film's pad is whole, so it would roof over under-track bases' pits. Takes away the pad's foundations over each
+	 * under base's 8 m lane (one row where the lane is on the pad's grid, two where it sits off it: the fluid chain's is
+	 * 2 m off) and lays whole ones beside the lane instead, 1 cm higher than the pad (they overlap its remaining rows).
+	 * The pad's foundations are lightweight instances by now (spawned as actors, then migrated to the lightweight
+	 * buildable subsystem and destroyed; dev80 found none as actors), so both kinds are looked for.
+	 */
+	void OSDevOpenPits(UWorld* World, const TArray<AFGBuildable*>& Chain)
+	{
+		UClass* Foundation = LoadClass<AFGBuildable>(nullptr, TEXT("/Game/FactoryGame/Buildable/Building/Foundation/Build_Foundation_8x1_01.Build_Foundation_8x1_01_C"));
+		AFGBuildableSubsystem* Buildables = AFGBuildableSubsystem::Get(World);
+		TArray<const AFGBuildable*> Under;
+		for (const AFGBuildable* Base : Chain)
+		{
+			const OpenStations::FBaseFootprint* Footprint = Base ? OpenStations::BaseHooks::FindFootprint(Base->GetClass()) : nullptr;
+			if (Footprint && Footprint->Placement == OpenStations::EOSBasePlacement::Under)
+			{
+				Under.Add(Base);
+			}
+		}
+		if (!Foundation || !Buildables || Under.Num() == 0)
+		{
+			return;
+		}
+		TOptional<double> TileZ;
+		const auto OverALane = [&Under](const FVector& At)
+		{
+			const FBox Tile(At - FVector(399.0, 399.0, 300.0), At + FVector(399.0, 399.0, 300.0));
+			for (const AFGBuildable* Base : Under)
+			{
+				if (FBox(FVector(-799.0, -399.0, -1100.0), FVector(799.0, 399.0, 100.0)).TransformBy(Base->GetActorTransform()).Intersect(Tile))
+				{
+					return true;
+				}
+			}
+			return false;
+		};
+		int32 OverActors = 0, OverLight = 0;
+		OSDevRemovePadTiles(World, OverALane, TileZ, OverActors, OverLight);
+		int32 Laid = 0;
+		for (const AFGBuildable* Base : Under)
+		{
+			if (!TileZ.IsSet())
+			{
+				break;   // no pad found over the lanes: nothing to patch, and no height to lay at
+			}
+			for (const double X : { -400.0, 400.0 })
+			{
+				for (const double Y : { -800.0, 800.0 })
+				{
+					FVector At = Base->GetActorTransform().TransformPosition(FVector(X, Y, 0.0));
+					At.Z = TileZ.GetValue() + 1.0;
+					const FTransform Transform(Base->GetActorRotation(), At);
+					if (AFGBuildable* Tile = Buildables->BeginSpawnBuildable(Foundation, Transform))
+					{
+						Tile->FinishSpawning(Transform);
+						++Laid;
+					}
+				}
+			}
+		}
+		OSDevReport(*GLog, FString::Printf(TEXT("FILM pits: %d under base(s), %d pad foundation(s) taken away (%d actors, %d lightweight), %d laid beside the lanes"),
+			Under.Num(), OverActors + OverLight, OverActors, OverLight, Laid));
+	}
+
 	/** Points the film camera at Base (with Also: at the middle between the two, for the crane film). */
 	void OSDevFilmLookAt(UWorld* World, const AFGBuildable* Base, TSharedRef<TWeakObjectPtr<ACameraActor>> Camera, const AFGBuildable* Also = nullptr)
 	{
@@ -2719,11 +3230,18 @@ namespace
 		}
 		// -OpenStationsFilmHeadOn: from across the track, straight at the base's middle, just over the car's container (top
 		// Z 740) so the arms show; else the angled view from the side. The crane film: from further across the track, both
-		// bases and the whole crane (container on the car at Z ~150 to the trolley at ~1900) in the picture.
+		// bases and the whole crane (container on the car at Z ~150 to the trolley at ~1900) in the picture. The over-track
+		// film: both bases from beside the track, a little under the hatches (Z 1007), so the open hatch shows from below. The
+		// under-track film: both bases from above beside the track, looking down into the pits (the near wall's rim, Z -60,
+		// stays below the line of sight to the far side's lift).
 		const bool bHeadOn = FParse::Param(FCommandLine::Get(), TEXT("OpenStationsFilmHeadOn"));
 		const bool bCrane = FParse::Param(FCommandLine::Get(), TEXT("OpenStationsFilmCrane"));
-		const FVector Eye = Frame.TransformPosition(bCrane ? FVector(0.0, -2900.0, 1150.0) : bHeadOn ? FVector(0.0, -1400.0, 950.0) : FVector(1000.0, -950.0, 1050.0));
-		const FVector Target = Frame.TransformPosition(bCrane ? FVector(0.0, 300.0, 1000.0) : bHeadOn ? FVector(0.0, 400.0, 650.0) : FVector(30.0, 220.0, 460.0));
+		const bool bOver = FParse::Param(FCommandLine::Get(), TEXT("OpenStationsFilmOver"));
+		const bool bUnder = FParse::Param(FCommandLine::Get(), TEXT("OpenStationsFilmUnder"));
+		const FVector Eye = Frame.TransformPosition(bOver ? FVector(0.0, -2300.0, 450.0) : bUnder ? FVector(0.0, -1800.0, 2000.0)
+			: bCrane ? FVector(0.0, -2900.0, 1150.0) : bHeadOn ? FVector(0.0, -1400.0, 950.0) : FVector(1000.0, -950.0, 1050.0));
+		const FVector Target = Frame.TransformPosition(bOver ? FVector(0.0, 0.0, 1000.0) : bUnder ? FVector(0.0, 150.0, -450.0)
+			: bCrane ? FVector(0.0, 300.0, 1000.0) : bHeadOn ? FVector(0.0, 400.0, 650.0) : FVector(30.0, 220.0, 460.0));
 		ACameraActor* New = World->SpawnActor<ACameraActor>(Eye, (Target - Eye).Rotation());
 		if (New)
 		{
@@ -2731,6 +3249,98 @@ namespace
 			Controller->SetViewTargetWithBlend(New, 0.0f);
 			*Camera = New;
 		}
+	}
+
+	/**
+	 * Under-track film: cuts to a close-up of the joint between the two bases' cars (the unloading car's back coupler and the
+	 * loading car's front one) while either lift's couplers unhitch or rehitch, and back to the wide shot (Wide) otherwise.
+	 * Follows the lifts' own state each frame, after the actors' tick (the poses are this frame's) and before the frame is
+	 * drawn. Returns the stop: the cuts end and the close-up camera goes; the view is left on the wide shot.
+	 */
+	TFunction<void()> OSDevFilmUnderCuts(UWorld* World, const AFGBuildable* Unload, const AFGBuildable* Load, TSharedRef<TWeakObjectPtr<ACameraActor>> Wide)
+	{
+		const TArray<TWeakObjectPtr<const UOSCargoSlideComponent>> Slides = {
+			Unload ? Unload->FindComponentByClass<UOSCargoSlideComponent>() : nullptr, Load ? Load->FindComponentByClass<UOSCargoSlideComponent>() : nullptr };
+		const TWeakObjectPtr<const AFGBuildable> WeakUnload = Unload, WeakLoad = Load;
+		TSharedRef<TWeakObjectPtr<ACameraActor>> Close = MakeShared<TWeakObjectPtr<ACameraActor>>();
+		TSharedRef<bool> bShowingClose = MakeShared<bool>(false);
+		TSharedRef<int32> Cuts = MakeShared<int32>(0);
+		TSharedRef<double> LastWanted = MakeShared<double>(-1.0);
+		const FDelegateHandle Ticked = FWorldDelegates::OnWorldPostActorTick.AddLambda(
+			[WeakWorld = TWeakObjectPtr<UWorld>(World), Slides, WeakUnload, WeakLoad, Wide, Close, bShowingClose, Cuts, LastWanted](UWorld* Here, ELevelTick, float)
+		{
+			APlayerController* Controller = Here == WeakWorld.Get() ? Here->GetFirstPlayerController() : nullptr;
+			if (!Controller || !WeakUnload.IsValid() || !WeakLoad.IsValid())
+			{
+				return;
+			}
+			bool bWant = false;
+			for (const TWeakObjectPtr<const UOSCargoSlideComponent>& Slide : Slides)
+			{
+				bWant |= Slide.IsValid() && Slide->IsUnderHitching();
+			}
+			// Held 0.5 s after the last (un)hitching frame: the timeline has a frame or two at rest between the knock and the
+			// pull (dev83 cut away and back for those: 8 cuts for 4 events).
+			const double Now = Here->GetTimeSeconds();
+			if (bWant)
+			{
+				*LastWanted = Now;
+			}
+			bWant = bWant || (*bShowingClose && Now - *LastWanted < 0.5);
+			if (bWant == *bShowingClose)
+			{
+				return;
+			}
+			if (bWant && !Close->IsValid())
+			{
+				// The joint: between the two wagons nearest the bases' middle (each docks off centre, the same way). Seen
+				// from the wide shot's side of the track, 45 degrees down, close enough for both coupler heads.
+				const FVector Middle = (WeakUnload->GetActorLocation() + WeakLoad->GetActorLocation()) / 2.0;
+				TArray<const AFGFreightWagon*> Near;
+				for (TActorIterator<AFGFreightWagon> It(Here); It; ++It)
+				{
+					if (FVector::Dist(It->GetActorLocation(), Middle) < 2000.0)
+					{
+						Near.Add(*It);
+					}
+				}
+				Near.Sort([&Middle](const AFGFreightWagon& A, const AFGFreightWagon& B)
+				{
+					return FVector::DistSquared(A.GetActorLocation(), Middle) < FVector::DistSquared(B.GetActorLocation(), Middle);
+				});
+				FTransform Joint = WeakUnload->GetActorTransform();
+				Joint.SetLocation(Near.Num() >= 2 ? (Near[0]->GetActorLocation() + Near[1]->GetActorLocation()) / 2.0 : Middle);
+				const FVector Eye = Joint.TransformPosition(FVector(0.0, -520.0, 560.0));
+				const FVector Target = Joint.TransformPosition(FVector(0.0, 0.0, 200.0));
+				if (ACameraActor* New = Here->SpawnActor<ACameraActor>(Eye, (Target - Eye).Rotation()))
+				{
+					New->GetCameraComponent()->SetFieldOfView(55.0f);
+					*Close = New;
+				}
+				OSDevReport(*GLog, FString::Printf(TEXT("FILM close-up at the cars' joint %s (%d wagon(s) near the bases' middle)"),
+					*OSDevVec(Joint.GetLocation()), Near.Num()));
+			}
+			if (ACameraActor* View = bWant ? Close->Get() : Wide->Get())
+			{
+				Controller->SetViewTargetWithBlend(View, 0.0f);
+				*bShowingClose = bWant;
+				*Cuts += bWant ? 1 : 0;
+			}
+		});
+		return [World, Ticked, Wide, Close, Cuts]()
+		{
+			FWorldDelegates::OnWorldPostActorTick.Remove(Ticked);
+			APlayerController* Controller = World->GetFirstPlayerController();
+			if (Controller && Wide->IsValid())
+			{
+				Controller->SetViewTargetWithBlend(Wide->Get(), 0.0f);
+			}
+			if (ACameraActor* Old = Close->Get())
+			{
+				Old->Destroy();
+			}
+			OSDevReport(*GLog, FString::Printf(TEXT("FILM close-up cuts: %d"), *Cuts));
+		};
 	}
 
 	/** One train over Chain (a station, an unloading base, a loading base and one more for track slack), two clips:
@@ -2762,14 +3372,20 @@ namespace
 				// Out of the picture: behind the camera, further along the track's far side.
 				Player->TeleportTo(Chain[1]->GetActorTransform().TransformPosition(FVector(5500.0, -1500.0, 300.0)), FRotator::ZeroRotator);
 			}
-			if (FParse::Param(FCommandLine::Get(), TEXT("OpenStationsFilmCrane")))
+			const bool bOver = FParse::Param(FCommandLine::Get(), TEXT("OpenStationsFilmOver"));
+			const bool bUnder = FParse::Param(FCommandLine::Get(), TEXT("OpenStationsFilmUnder"));
+			if (bOver || bUnder || FParse::Param(FCommandLine::Get(), TEXT("OpenStationsFilmCrane")))
 			{
-				// Both bases' cranes at once (they run together): one clip of the whole 27 s transfer and the way home.
+				// Both bases at once (they run together): one clip of the whole 27 s transfer and the way home. Over-track: the
+				// unloading base hoists its container up in the first half, the loading base lowers one in the second.
 				OSDevFilmLookAt(World, Chain[1], Camera, Chain[2]);
-				After(5.0f, [World, Directory, Prefix, Stage, Camera, After, Dock]()
+				After(5.0f, [World, Chain, Directory, Prefix, Stage, Camera, After, Dock, bOver, bUnder]()
 				{
-					OSDevFilmRecord(World, FPaths::Combine(Directory, Prefix + TEXT("-crane")), 31.0, [World, Stage, Camera]()
+					// Under-track: cut-ins of the couplers (un)hitching between the two cars, the wide shot otherwise.
+					const TFunction<void()> StopCuts = bUnder ? OSDevFilmUnderCuts(World, Chain[1], Chain[2], Camera) : TFunction<void()>([]() {});
+					OSDevFilmRecord(World, FPaths::Combine(Directory, Prefix + (bOver ? TEXT("-over") : bUnder ? TEXT("-under") : TEXT("-crane"))), 31.0, [World, Stage, Camera, StopCuts]()
 					{
+						StopCuts();
 						OSDevFilmLookAt(World, nullptr, Camera);
 						*Stage = 2;
 					});
@@ -2819,6 +3435,1380 @@ namespace
 		}, 4, BeforeDock);
 	}
 
+	// ---- The port look (-OpenStationsDevPortLook): every cargo port variant on its own, what is at each port, and shots ----
+
+	/** A base's cargo ports (belt or pipe connections). */
+	TArray<USceneComponent*> OSDevCargoPorts(AFGBuildable* Base)
+	{
+		TArray<USceneComponent*> Out;
+		TInlineComponentArray<USceneComponent*> Scenes(Base);
+		for (USceneComponent* Scene : Scenes)
+		{
+			if (Cast<UFGFactoryConnectionComponent>(Scene) || Cast<UFGPipeConnectionComponentBase>(Scene))
+			{
+				Out.Add(Scene);
+			}
+		}
+		return Out;
+	}
+
+	/**
+	 * What a player sees at each of Base's ports: "PORTLOOK <base>.<port>: facing <dir>, at <base frame>; surface <what> at
+	 * <d> cm (behind the port: negative); visible within 150 cm: <base parts, nearest first>". The surface is the first
+	 * visibility hit of a trace from 150 cm out along the port's facing back to 60 cm behind it.
+	 */
+	void OSDevDescribePorts(UWorld* World, AFGBuildable* Base)
+	{
+		const FTransform BaseTransform = Base->GetActorTransform();
+		for (USceneComponent* Port : OSDevCargoPorts(Base))
+		{
+			const FVector At = Port->GetComponentLocation();
+			const FVector Facing = Port->GetForwardVector();
+			const FVector LocalFacing = BaseTransform.InverseTransformVectorNoScale(Facing);
+			const TCHAR* Dir = LocalFacing.Z > 0.7 ? TEXT("up") : LocalFacing.Z < -0.7 ? TEXT("down")
+				: LocalFacing.Y > 0.7 ? TEXT("+Y (out)") : LocalFacing.Y < -0.7 ? TEXT("-Y") : LocalFacing.X > 0.7 ? TEXT("+X") : TEXT("-X");
+			FHitResult Hit;
+			FCollisionQueryParams Params(TEXT("OSDevPortLook"), true);
+			const bool bHit = World->LineTraceSingleByChannel(Hit, At + Facing * 150.0, At - Facing * 60.0, ECC_Visibility, Params);
+			const FString Surface = bHit ? FString::Printf(TEXT("%s.%s at %+.0f cm"), *GetNameSafe(Hit.GetActor()), *GetNameSafe(Hit.GetComponent()),
+				FVector::DotProduct(Hit.ImpactPoint - At, Facing)) : FString(TEXT("none within 150 cm out / 60 cm behind"));
+			TArray<TPair<double, FString>> Near;
+			TInlineComponentArray<UPrimitiveComponent*> Prims(Base);
+			for (const UPrimitiveComponent* Prim : Prims)
+			{
+				if (!Prim || !Prim->IsVisible() || !Prim->IsRegistered())
+				{
+					continue;
+				}
+				const double Distance = FMath::Sqrt(Prim->Bounds.GetBox().ComputeSquaredDistanceToPoint(At));
+				if (Distance <= 150.0)
+				{
+					Near.Emplace(Distance, FString::Printf(TEXT("%s (%.0f)"), *Prim->GetName(), Distance));
+				}
+			}
+			Near.Sort([](const TPair<double, FString>& A, const TPair<double, FString>& B) { return A.Key < B.Key; });
+			TArray<FString> Names;
+			for (const TPair<double, FString>& Entry : Near)
+			{
+				Names.Add(Entry.Value);
+			}
+			OSDevReport(*GLog, FString::Printf(TEXT("PORTLOOK %s.%s: facing %s, at %s; surface %s; visible within 150 cm: %s"), *Base->GetClass()->GetName(),
+				*Port->GetName(), Dir, *OSDevVec(BaseTransform.InverseTransformPosition(At)), *Surface, Names.Num() > 0 ? *FString::Join(Names, TEXT(", ")) : TEXT("nothing")));
+		}
+	}
+
+	/**
+	 * Builds every cargo port variant (freight and fluid; side, below, up, over, under, over side, under side) on its
+	 * own with the build gun, opens the pad under the under-track ones, logs PORTLOOK lines for every port, then takes one
+	 * shot per base from out along its ports' facing (PortLook_NN) and the same again with a marker post along each port
+	 * (PortLookMarked_NN). The pad is 100 m up, so the cameras for ports facing down look up from under it.
+	 */
+	/**
+	 * Adds the build steps of every freight and fluid port variant (side, below, up, over, under, over side, under side), each
+	 * a station with the base after it (a cargo base must attach to a train platform, FGCDMustAttachToTrainPlatform), on
+	 * the pad around Origin: columns 40 m apart along X, rows 22 m apart along Y (a side base's deck reaches ~13 m to one
+	 * side). Returns the bases built (filled as the plan runs). Tag prefixes the "NOT BUILT" lines.
+	 */
+	/** Row pitch of the port variant layout (port look, hookup), and its pad: 22 x 34 tiles, Y -51..+221 m, past the last row's far ends. */
+	constexpr double OSDevPortVariantRowPitch = 3600.0;
+	void OSDevSpawnPortVariantPad(UWorld* World, const FVector& Origin)
+	{
+		OSDevSpawnPad(World, Origin + FVector(4000.0, 8500.0, 0.0), 22, 34);
+	}
+
+	TSharedRef<TArray<AFGBuildable*>> OSDevAddPortVariantSteps(UWorld* World, TSharedRef<FOSDevPlan> Plan, const FVector& Origin, const FString& Tag)
+	{
+		TSharedRef<TArray<AFGBuildable*>> Bases = MakeShared<TArray<AFGBuildable*>>();
+		static const TCHAR* const Directions[] = { TEXT(""), TEXT("Below"), TEXT("Up"), TEXT("Over"), TEXT("Under"), TEXT("OverSide"), TEXT("UnderSide") };
+		int32 Column = 0;
+		for (const TCHAR* Kind : { TEXT("Freight"), TEXT("Fluid") })
+		{
+			for (int32 Row = 0; Row < UE_ARRAY_COUNT(Directions); ++Row)
+			{
+				// Rows 36 m apart (22 m to dev104): a side port's far end (10 m out, the container's body beyond it) and the
+				// vertical ports' tanks reached into the next row, and the test's clicks hit that row's bases.
+				const FVector At = Origin + FVector(Column * 4000.0, -3000.0 + Row * OSDevPortVariantRowPitch, 60.0);
+				const FString Name = FString(Kind) + Directions[Row];
+				TSharedRef<AFGBuildable*> Station = MakeShared<AFGBuildable*>(nullptr);
+				Plan->Steps.Add([World, At, Station](TFunction<void()> Next)
+				{
+					OSDevGunBuild(World, OSDevFindPieceRecipe(TEXT("Station")), TEXT("Station"), OSDevPointAimAt(At), [Station, Next](AFGBuildable* Built)
+					{
+						*Station = Built;
+						Next();
+					});
+				});
+				Plan->Steps.Add([World, Bases, Station, Name, Tag](TFunction<void()> Next)
+				{
+					if (!*Station)
+					{
+						OSDevReport(*GLog, FString::Printf(TEXT("%s %s: NOT BUILT (its station wasn't)"), *Tag, *Name));
+						Next();
+						return;
+					}
+					OSDevGunBuild(World, OSDevFindPieceRecipe(Name), Name, OSDevAfterAim([Station]() { return *Station; }), [Bases, Name, Next, Tag](AFGBuildable* Built)
+					{
+						if (Built)
+						{
+							Bases->Add(Built);
+						}
+						else
+						{
+							OSDevReport(*GLog, FString::Printf(TEXT("%s %s: NOT BUILT"), *Tag, *Name));
+						}
+						Next();
+					});
+				});
+			}
+			++Column;
+		}
+		return Bases;
+	}
+
+	/**
+	 * Opens the pad under the port variants: the under-track bases' pits (OSDevOpenPits), and the tiles under the Below bases'
+	 * decks, whose ports face down into the pad (dev90's shots looked into it).
+	 */
+	void OSDevOpenPortVariantPads(UWorld* World, const TArray<AFGBuildable*>& Bases, const FString& Tag)
+	{
+		OSDevOpenPits(World, Bases);
+		TArray<const AFGBuildable*> Below;
+		for (const AFGBuildable* Base : Bases)
+		{
+			if (Base->GetClass()->GetName().Contains(TEXT("Below")))
+			{
+				Below.Add(Base);
+			}
+		}
+		TOptional<double> TileZ;
+		int32 Actors = 0, Light = 0;
+		OSDevRemovePadTiles(World, [&Below](const FVector& At)
+		{
+			const FBox Tile(At - FVector(399.0, 399.0, 300.0), At + FVector(399.0, 399.0, 300.0));
+			for (const AFGBuildable* Base : Below)
+			{
+				if (FBox(FVector(-799.0, 290.0, -300.0), FVector(799.0, 1314.0, 100.0)).TransformBy(Base->GetActorTransform()).Intersect(Tile))
+				{
+					return true;
+				}
+			}
+			return false;
+		}, TileZ, Actors, Light);
+		OSDevReport(*GLog, FString::Printf(TEXT("%s pad: %d tile(s) taken away under %d Below deck(s)"), *Tag, Actors + Light, Below.Num()));
+	}
+
+	// ---- The hologram look (-OpenStationsDevHoloLook): what a player sees while placing each base, per build mode ----
+
+	struct FOSDevHoloShot
+	{
+		FString Piece;
+		int32 Layout = 0;   // 0 the hologram's default (mixed), 1 loading-only, 2 unloading-only
+		bool bKeep = false; // the same hologram as the look before (a mode switch on it, not a fresh one)
+	};
+
+	/**
+	 * One hologram look: the menu recipe in the build gun (fresh hologram), the build mode selected as with the build mode
+	 * key, the player 25 m out and 12 m up looking at a pad point, then a shot from the player's own view (a camera actor
+	 * would move the build gun's aim with it). Logs the hologram's class, the mode it took and its disqualifiers.
+	 */
+	void OSDevHoloStep(UWorld* World, TSharedRef<TArray<FOSDevHoloShot>> Shots, const int32 Index, const FVector& Target, const FString& Directory)
+	{
+		APlayerController* Controller = World->GetFirstPlayerController();
+		AFGCharacterPlayer* Player = Controller ? Cast<AFGCharacterPlayer>(Controller->GetPawn()) : nullptr;
+		AFGBuildGun* Gun = Player ? Player->GetBuildGun() : nullptr;
+		if (!Gun || Index >= Shots->Num())
+		{
+			if (Gun)
+			{
+				Gun->GotoNoneState();
+			}
+			OSDevReport(*GLog, FString::Printf(TEXT("HOLOLOOK DONE: %d of %d looks"), FMath::Min(Index, Shots->Num()), Shots->Num()));
+			UE_LOG(LogOpenStations, Log, TEXT("OPENSTATIONS HOLOLOOK DONE"));
+			return;
+		}
+		const FOSDevHoloShot Shot = (*Shots)[Index];
+		const TSubclassOf<UFGRecipe> Recipe = OSDevFindPieceRecipe(Shot.Piece);
+		if (!Recipe)
+		{
+			OSDevReport(*GLog, FString::Printf(TEXT("HOLOLOOK %02d %s FAIL: no recipe"), Index, *Shot.Piece));
+			OSDevHoloStep(World, Shots, Index + 1, Target, Directory);
+			return;
+		}
+		if (UFGInventoryComponent* Inventory = Player->GetInventory())
+		{
+			for (const FItemAmount& Ingredient : UFGRecipe::GetIngredients(World, Recipe))
+			{
+				Inventory->AddStack(FInventoryStack(Ingredient.Amount, Ingredient.ItemClass), true);
+			}
+		}
+		if (!Player->IsBuildGunEquipped())
+		{
+			Player->ToggleBuildGun();
+		}
+		if (!Shot.bKeep)
+		{
+			Gun->GotoNoneState();
+			Gun->GotoBuildState(Recipe);
+		}
+		if (UCharacterMovementComponent* Movement = Player->GetCharacterMovement())
+		{
+			Movement->SetMovementMode(MOVE_Flying);
+		}
+		const FVector Stand = Target + FVector(-1500.0, -2000.0, 1200.0);
+		Player->TeleportTo(Stand, (Target - Stand).Rotation());
+		FTimerHandle ModeHandle;
+		World->GetTimerManager().SetTimer(ModeHandle, FTimerDelegate::CreateWeakLambda(World, [World, Shots, Index, Target, Directory, Shot]()
+		{
+			OSDevAimAt(World, Target);
+			APlayerController* C = World->GetFirstPlayerController();
+			AFGCharacterPlayer* P = C ? Cast<AFGCharacterPlayer>(C->GetPawn()) : nullptr;
+			AFGBuildGun* G = P ? P->GetBuildGun() : nullptr;
+			if (G && Shot.Layout != 0)
+			{
+				G->SetCurrentBuildGunMode(OpenStations::LayoutModes::ModeFor(Shot.Layout));
+			}
+			else if (G && Shot.bKeep)
+			{
+				// Back to mixed on the same hologram: its default mode, as the build mode key cycles to it.
+				const UFGBuildGunStateBuild* KeptState = Cast<UFGBuildGunStateBuild>(G->GetCurrentState());
+				if (AFGHologram* Kept = KeptState ? KeptState->GetHologram() : nullptr)
+				{
+					G->SetCurrentBuildGunMode(Kept->GetDefaultBuildGunMode());
+				}
+			}
+			FTimerHandle ShotHandle;
+			World->GetTimerManager().SetTimer(ShotHandle, FTimerDelegate::CreateWeakLambda(World, [World, Shots, Index, Target, Directory, Shot]()
+			{
+				OSDevAimAt(World, Target);
+				APlayerController* C2 = World->GetFirstPlayerController();
+				AFGCharacterPlayer* P2 = C2 ? Cast<AFGCharacterPlayer>(C2->GetPawn()) : nullptr;
+				AFGBuildGun* G2 = P2 ? P2->GetBuildGun() : nullptr;
+				const UFGBuildGunStateBuild* State = G2 ? Cast<UFGBuildGunStateBuild>(G2->GetCurrentState()) : nullptr;
+				AFGHologram* Hologram = State ? State->GetHologram() : nullptr;
+				const TSubclassOf<UFGHologramBuildModeDescriptor> Wanted = OpenStations::LayoutModes::ModeFor(Shot.Layout);
+				TInlineComponentArray<UStaticMeshComponent*> Meshes(Hologram);
+				int32 Shown = 0;
+				int32 MarkersIn = 0;
+				int32 MarkersOut = 0;
+				for (const UStaticMeshComponent* Mesh : Meshes)
+				{
+					Shown += Mesh && Mesh->IsVisible() && Mesh->GetStaticMesh() ? 1 : 0;
+					const FString Material = Mesh && Mesh->GetMaterial(0) ? Mesh->GetMaterial(0)->GetName() : FString();
+					MarkersIn += Material.StartsWith(TEXT("Hologram_")) && Material.EndsWith(TEXT("_Input")) ? 1 : 0;
+					MarkersOut += Material.StartsWith(TEXT("Hologram_")) && Material.EndsWith(TEXT("_Output")) ? 1 : 0;
+				}
+				// The port markers must say the layout (cargo bases): loading-only all inputs, unloading-only all outputs,
+				// mixed half and half.
+				const bool bCargo = Shot.Piece.StartsWith(TEXT("Freight")) || Shot.Piece.StartsWith(TEXT("Fluid"));
+				const bool bMarkers = !bCargo || (MarkersIn + MarkersOut > 0 && (Shot.Layout == 1 ? MarkersOut == 0 : Shot.Layout == 2 ? MarkersIn == 0 : MarkersIn == MarkersOut));
+				OSDevReport(*GLog, FString::Printf(TEXT("HOLOLOOK %02d %s layout %d: hologram %s (%s) at %s, mode %s, %d mesh components shown, markers in %d / out %d, disqualifiers [%s]"),
+					Index, *Shot.Piece, Shot.Layout, *GetNameSafe(Hologram), Hologram ? *GetNameSafe(Hologram->GetBuildClass()) : TEXT("-"),
+					Hologram ? *OSDevVec(Hologram->GetActorLocation()) : TEXT("-"),
+					!Wanted ? TEXT("default") : Hologram && Hologram->IsCurrentBuildMode(Wanted) ? TEXT("selected") : TEXT("NOT SELECTED"),
+					Shown, MarkersIn, MarkersOut, *OSDevDisqualifiers(Hologram)));
+				if (bCargo)
+				{
+					// A stable key for the results history (no positions or actor names before PASS/FAIL).
+					OSDevReport(*GLog, FString::Printf(TEXT("HOLOMARKERS %s%s layout %d %s: in %d, out %d"), *Shot.Piece, Shot.bKeep ? TEXT(" switched") : TEXT(""), Shot.Layout,
+						bMarkers ? TEXT("PASS") : TEXT("FAIL"), MarkersIn, MarkersOut));
+				}
+				// Freight and Fluid, mixed and loading-only: every hologram mesh (the port markers, dev113).
+				if (Index < 2 || Index == 21 || Index == 22)
+				{
+					for (const UStaticMeshComponent* Mesh : Meshes)
+					{
+						OSDevReport(*GLog, FString::Printf(TEXT("HOLOLOOK %02d part %s (%s): mesh %s, material %s, visible %d, at %s, parent %s"), Index, *GetNameSafe(Mesh),
+							*GetNameSafe(Mesh ? Mesh->GetClass() : nullptr), *GetNameSafe(Mesh ? Mesh->GetStaticMesh() : nullptr), *GetNameSafe(Mesh ? Mesh->GetMaterial(0) : nullptr),
+							Mesh && Mesh->IsVisible() ? 1 : 0, Mesh && Hologram ? *OSDevVec(Hologram->GetActorTransform().InverseTransformPosition(Mesh->GetComponentLocation())) : TEXT("-"),
+							*GetNameSafe(Mesh ? Mesh->GetAttachParent() : nullptr)));
+					}
+				}
+				const FString File = FPaths::Combine(Directory, FString::Printf(TEXT("HoloLook_%02d.png"), Index));
+				FScreenshotRequest::RequestScreenshot(File, false, false);
+				FTimerHandle NextHandle;
+				World->GetTimerManager().SetTimer(NextHandle, FTimerDelegate::CreateWeakLambda(World, [World, Shots, Index, Target, Directory]()
+				{
+					OSDevHoloStep(World, Shots, Index + 1, Target, Directory);
+				}), 1.5f, false);
+			}), 2.0f, false);
+		}), 1.5f, false);
+	}
+
+	void OSDevHoloLook(UWorld* World)
+	{
+		FString Directory;
+		if (!FParse::Value(FCommandLine::Get(), TEXT("-OpenStationsShotDir="), Directory))
+		{
+			Directory = FPaths::ProjectSavedDir() / TEXT("OpenStations");
+		}
+		OSDevUnlockTrains(World, *GLog);
+		FTimerHandle Handle;
+		World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [World, Directory]()
+		{
+			AFGCharacterPlayer* Player = OSDevFirstPlayer(World);
+			if (!Player)
+			{
+				OSDevReport(*GLog, TEXT("HOLOLOOK FAIL: no player"));
+				UE_LOG(LogOpenStations, Log, TEXT("OPENSTATIONS HOLOLOOK DONE"));
+				return;
+			}
+			if (AFGTimeOfDaySubsystem* Time = AFGTimeOfDaySubsystem::Get(World))
+			{
+				Time->SetDaySeconds(39600.0f);
+			}
+			const FVector Origin(-81600.0, 217477.0, 11492.0);
+			OSDevSpawnPad(World, Origin + FVector(4000.0, 4000.0, 0.0), 22, 21);
+			Player->TeleportTo(Origin + FVector(4000.0, 4000.0, 300.0), FRotator::ZeroRotator);
+			TSharedRef<TArray<FOSDevHoloShot>> Shots = MakeShared<TArray<FOSDevHoloShot>>();
+			for (const TCHAR* Kind : { TEXT("Freight"), TEXT("Fluid") })
+			{
+				for (const TCHAR* Direction : { TEXT(""), TEXT("Below"), TEXT("Up"), TEXT("Over"), TEXT("Under"), TEXT("OverSide"), TEXT("UnderSide") })
+				{
+					for (int32 Layout = 0; Layout < 3; ++Layout)
+					{
+						Shots->Add({ FString(Kind) + Direction, Layout });
+					}
+				}
+			}
+			for (const TCHAR* Plain : { TEXT("Station"), TEXT("StationRight"), TEXT("StationOver"), TEXT("StationUnder"), TEXT("Empty"), TEXT("EmptyOver"), TEXT("EmptyUnder") })
+			{
+				Shots->Add({ Plain, 0 });
+			}
+			// Mode switches on one hologram (looks 49-52): loading-only, back to mixed, unloading-only, mixed again.
+			Shots->Add({ TEXT("FreightUp"), 1, false });
+			Shots->Add({ TEXT("FreightUp"), 0, true });
+			Shots->Add({ TEXT("FreightUp"), 2, true });
+			Shots->Add({ TEXT("FreightUp"), 0, true });
+			// The middle of the pad, where nothing stands.
+			const FVector Target = Origin + FVector(4000.0, 4000.0, 60.0);
+			FTimerHandle StartHandle;
+			World->GetTimerManager().SetTimer(StartHandle, FTimerDelegate::CreateWeakLambda(World, [World, Shots, Target, Directory]()
+			{
+				OSDevHoloStep(World, Shots, 0, Target, Directory);
+			}), 3.0f, false);
+		}), 3.0f, false);
+	}
+
+	void OSDevPortLook(UWorld* World)
+	{
+		FString Directory;
+		if (!FParse::Value(FCommandLine::Get(), TEXT("-OpenStationsShotDir="), Directory))
+		{
+			Directory = FPaths::ProjectSavedDir() / TEXT("OpenStations");
+		}
+		OSDevUnlockTrains(World, *GLog);
+		FTimerHandle Handle;
+		World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [World, Directory]()
+		{
+			AFGCharacterPlayer* Player = OSDevFirstPlayer(World);
+			if (!Player)
+			{
+				OSDevReport(*GLog, TEXT("PORTLOOK FAIL: no player"));
+				UE_LOG(LogOpenStations, Log, TEXT("OPENSTATIONS PORTLOOK DONE"));
+				return;
+			}
+			if (AFGTimeOfDaySubsystem* Time = AFGTimeOfDaySubsystem::Get(World))
+			{
+				Time->SetDaySeconds(39600.0f);
+			}
+			const FVector Origin(-81600.0, 217477.0, 11492.0);
+			OSDevSpawnPortVariantPad(World, Origin);
+			Player->TeleportTo(Origin + FVector(4000.0, 4000.0, 300.0), FRotator::ZeroRotator);
+			TSharedRef<FOSDevPlan> Plan = MakeShared<FOSDevPlan>();
+			TSharedRef<TArray<AFGBuildable*>> Bases = OSDevAddPortVariantSteps(World, Plan, Origin, TEXT("PORTLOOK"));
+			Plan->OnFinished = [World, Directory, Bases](const TArray<FOSDevShot>&)
+			{
+				OSDevOpenPortVariantPads(World, *Bases, TEXT("PORTLOOK"));
+				TArray<FOSDevShot> Shots;
+				for (AFGBuildable* Base : *Bases)
+				{
+					OSDevDescribePorts(World, Base);
+					const TArray<USceneComponent*> Ports = OSDevCargoPorts(Base);
+					if (Ports.Num() == 0)
+					{
+						continue;
+					}
+					FVector Centre = FVector::ZeroVector, Facing = FVector::ZeroVector;
+					for (const USceneComponent* Port : Ports)
+					{
+						Centre += Port->GetComponentLocation();
+						Facing += Port->GetForwardVector();
+					}
+					Centre /= Ports.Num();
+					Facing = Facing.GetSafeNormal();
+					// Out along the ports' facing, back along the track a little, and up (side ports) or across (up/down
+					// ports) so the shot has some perspective on the face the ports sit on.
+					FOSDevShot Shot;
+					Shot.Target = Centre;
+					// 9 m out for sideways ports (rows are 22 m apart: dev90's 18 m stood in the next row's base), 18 m otherwise.
+					Shot.EyeOffset = Facing * (FMath::Abs(Facing.Z) < 0.5 ? 900.0 : 1800.0) - Base->GetActorForwardVector() * 700.0
+						// Sideways ports under the base (UnderSide: the pit's wall) are seen from under the pad (dev91: from above, the
+						// camera looked at the pad's edge).
+						+ (FMath::Abs(Facing.Z) < 0.5 ? FVector(0.0, 0.0, Centre.Z < Base->GetActorLocation().Z ? -300.0 : 400.0) : -Base->GetActorRightVector() * 900.0);
+					Shots.Add(Shot);
+					OSDevReport(*GLog, FString::Printf(TEXT("PORTLOOK shot %02d: %s, %d ports facing %s"), Shots.Num() - 1, *Base->GetClass()->GetName(), Ports.Num(), *OSDevVec(Facing * 100.0)));
+				}
+				OSDevShoot(World, Shots, Directory, 0, [World, Directory, Shots]()
+				{
+					// Marker posts along each port's facing (as the up-port check's), then the same shots again.
+					UStaticMesh* Post = LoadObject<UStaticMesh>(nullptr, TEXT("/Game/FactoryGame/Buildable/Building/Pillars/Mesh/SM_Beam_01.SM_Beam_01"));
+					int32 Markers = 0;
+					for (TActorIterator<AFGBuildableTrainPlatformCargo> It(World); It && Post; ++It)
+					{
+						for (const USceneComponent* Port : OSDevCargoPorts(*It))
+						{
+							const FTransform Transform(FRotationMatrix::MakeFromZ(Port->GetForwardVector()).ToQuat(), Port->GetComponentLocation(), FVector(0.3, 0.3, 4.0));
+							if (AStaticMeshActor* Marker = World->SpawnActor<AStaticMeshActor>(AStaticMeshActor::StaticClass(), Transform))
+							{
+								Marker->GetStaticMeshComponent()->SetMobility(EComponentMobility::Movable);
+								Marker->GetStaticMeshComponent()->SetStaticMesh(Post);
+								Marker->GetStaticMeshComponent()->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+								Marker->SetActorTransform(Transform);
+								++Markers;
+							}
+						}
+					}
+					OSDevReport(*GLog, FString::Printf(TEXT("PORTLOOK markers: %d"), Markers));
+					OSDevShoot(World, Shots, Directory, 0, []()
+					{
+						UE_LOG(LogOpenStations, Log, TEXT("OPENSTATIONS PORTLOOK DONE"));
+					}, TEXT("PortLookMarked_"));
+				}, TEXT("PortLook_"));
+			};
+			OSDevRunPlan(World, Plan);
+		}), 3.0f, false);
+	}
+
+	// ---- The port hookup test (-OpenStationsDevPortHookup): belts, lifts and pipes onto every port, then flow ----
+
+	/** Gives the schematics that unlock these recipes (as OSDevUnlockTrains does for the train recipes). */
+	void OSDevUnlockRecipes(UWorld* World, std::initializer_list<const TCHAR*> RecipePaths)
+	{
+		AFGSchematicManager* Schematics = AFGSchematicManager::Get(World);
+		TSet<UClass*> Wanted;
+		for (const TCHAR* Path : RecipePaths)
+		{
+			if (UClass* Recipe = LoadClass<UFGRecipe>(nullptr, Path))
+			{
+				Wanted.Add(Recipe);
+			}
+		}
+		if (!Schematics || Wanted.Num() == 0)
+		{
+			OSDevReport(*GLog, TEXT("HOOKUP: no schematic manager or recipes"));
+			return;
+		}
+		TArray<TSubclassOf<UFGSchematic>> All;
+		Schematics->GetAllSchematics(All);
+		for (const TSubclassOf<UFGSchematic>& Schematic : All)
+		{
+			bool bWanted = false;
+			for (const UFGUnlock* Unlock : UFGSchematic::GetUnlocks(Schematic))
+			{
+				if (const UFGUnlockRecipe* RecipeUnlock = Cast<UFGUnlockRecipe>(Unlock))
+				{
+					for (const TSubclassOf<UFGRecipe>& Recipe : RecipeUnlock->GetRecipesToUnlock())
+					{
+						bWanted |= Wanted.Contains(Recipe.Get());
+					}
+				}
+			}
+			if (bWanted && !Schematics->IsSchematicPurchased(Schematic))
+			{
+				Schematics->GiveAccessToSchematic(Schematic, nullptr);
+				OSDevReport(*GLog, FString::Printf(TEXT("HOOKUP: schematic %s given"), *Schematic->GetName()));
+			}
+		}
+	}
+
+	/** One click of a multi-step build: where the player stands, what they aim at, and what the aim must hit (or null). */
+	struct FOSDevClick
+	{
+		FVector Stand;
+		FVector Point;
+		TWeakObjectPtr<AActor> Expected;
+		/** Log how far the hologram is from here when the click fires (0: it snapped to the port there). */
+		bool bCheckSnap = false;
+		FVector SnapTo = FVector::ZeroVector;
+		/** Move the player so the camera itself is at Stand (straight-on looks at vertical ports). The other stands were
+		 * tuned with the camera where it is: dev101 moved every click and its flatter far-end rays hit the next row. */
+		bool bCameraOnStand = false;
+	};
+
+	struct FOSDevClickJob
+	{
+		TSubclassOf<UFGRecipe> Recipe;
+		FString Label;
+		TArray<FOSDevClick> Clicks;
+		int32 Next = 0;
+		int32 Try = 0;
+		TSet<AActor*> Before;
+		TFunction<void(AFGBuildable*)> Done;
+	};
+
+	void OSDevClickStep(UWorld* World, TSharedRef<FOSDevClickJob> Job);
+
+	/**
+	 * A belt, lift or pipe with the player's real build gun, one click per FOSDevClick (start, then end): the multi-step
+	 * placement a player makes. Done gets the new conveyor or pipe (or null after 2 tries). Logs each click's hit,
+	 * hologram and disqualifiers.
+	 */
+	void OSDevGunClicks(UWorld* World, const TSubclassOf<UFGRecipe> Recipe, const FString& Label, TArray<FOSDevClick> Clicks, TFunction<void(AFGBuildable*)> Done)
+	{
+		APlayerController* Controller = World->GetFirstPlayerController();
+		AFGCharacterPlayer* Player = Controller ? Cast<AFGCharacterPlayer>(Controller->GetPawn()) : nullptr;
+		if (!Player || !Player->GetBuildGun() || !Recipe)
+		{
+			OSDevReport(*GLog, FString::Printf(TEXT("HOOKUP %s: no player, build gun or recipe"), *Label));
+			Done(nullptr);
+			return;
+		}
+		// Belts and pipes cost by length: plenty of every ingredient.
+		if (UFGInventoryComponent* Inventory = Player->GetInventory())
+		{
+			for (const FItemAmount& Ingredient : UFGRecipe::GetIngredients(World, Recipe))
+			{
+				Inventory->AddStack(FInventoryStack(Ingredient.Amount * 50, Ingredient.ItemClass), true);
+			}
+		}
+		if (!Player->IsBuildGunEquipped())
+		{
+			Player->ToggleBuildGun();
+		}
+		TSharedRef<FOSDevClickJob> Job = MakeShared<FOSDevClickJob>();
+		Job->Recipe = Recipe;
+		Job->Label = Label;
+		Job->Clicks = MoveTemp(Clicks);
+		Job->Done = MoveTemp(Done);
+		FTimerHandle Handle;
+		World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [World, Job]()
+		{
+			APlayerController* C = World->GetFirstPlayerController();
+			AFGCharacterPlayer* P = C ? Cast<AFGCharacterPlayer>(C->GetPawn()) : nullptr;
+			// Out of the build state and back: a fresh hologram. Re-selecting the same recipe kept the old one, half placed
+			// (dev97: one pipe hologram carried through every later hookup, so each "first click" was another one's second).
+			if (P && P->GetBuildGun())
+			{
+				P->GetBuildGun()->GotoNoneState();
+				P->GetBuildGun()->GotoBuildState(Job->Recipe);
+			}
+			Job->Before.Reset();
+			for (TActorIterator<AFGBuildable> It(World); It; ++It)
+			{
+				Job->Before.Add(*It);
+			}
+			OSDevClickStep(World, Job);
+		}), 1.0f, false);
+	}
+
+	void OSDevClickStep(UWorld* World, TSharedRef<FOSDevClickJob> Job)
+	{
+		APlayerController* Controller = World->GetFirstPlayerController();
+		AFGCharacterPlayer* Player = Controller ? Cast<AFGCharacterPlayer>(Controller->GetPawn()) : nullptr;
+		if (!Player)
+		{
+			Job->Done(nullptr);
+			return;
+		}
+		if (Job->Next >= Job->Clicks.Num())
+		{
+			// Every click made: what did it build?
+			FTimerHandle CheckHandle;
+			World->GetTimerManager().SetTimer(CheckHandle, FTimerDelegate::CreateWeakLambda(World, [World, Job]()
+			{
+				AFGBuildable* Made = nullptr;
+				for (TActorIterator<AFGBuildable> It(World); It; ++It)
+				{
+					if (!Job->Before.Contains(*It) && (Cast<AFGBuildableConveyorBase>(*It) || Cast<AFGBuildablePipeline>(*It)))
+					{
+						Made = *It;
+					}
+				}
+				if (Made || ++Job->Try >= 2)
+				{
+					OSDevReport(*GLog, FString::Printf(TEXT("HOOKUP %s: %s (try %d)"), *Job->Label, Made ? *FString::Printf(TEXT("built %s"), *Made->GetName()) : TEXT("NOTHING BUILT"), Job->Try));
+					const TFunction<void(AFGBuildable*)> Finish = Job->Done;
+					Finish(Made);
+					return;
+				}
+				Job->Next = 0;
+				APlayerController* C = World->GetFirstPlayerController();
+				AFGCharacterPlayer* P = C ? Cast<AFGCharacterPlayer>(C->GetPawn()) : nullptr;
+				if (P && P->GetBuildGun())
+				{
+					P->GetBuildGun()->GotoNoneState();
+					P->GetBuildGun()->GotoBuildState(Job->Recipe);
+				}
+				OSDevClickStep(World, Job);
+			}), 1.5f, false);
+			return;
+		}
+		const FOSDevClick Click = Job->Clicks[Job->Next];
+		if (UCharacterMovementComponent* Movement = Player->GetCharacterMovement())
+		{
+			Movement->SetMovementMode(MOVE_Flying);
+		}
+		// A stand inside something refuses the teleport (dev96: 20 times, beside the next row's station): higher, then closer.
+		bool bThere = false;
+		for (const FVector& Nudge : { FVector::ZeroVector, FVector(0.0, 0.0, 300.0), FVector(0.0, 0.0, 600.0), (Click.Point - Click.Stand) * 0.4 })
+		{
+			if (Player->TeleportTo(Click.Stand + Nudge, (Click.Point - Click.Stand - Nudge).Rotation()))
+			{
+				bThere = true;
+				break;
+			}
+		}
+		if (!bThere)
+		{
+			OSDevReport(*GLog, FString::Printf(TEXT("HOOKUP %s click %d: TELEPORT FAILED to %s and nearby (player stays at %s)"), *Job->Label, Job->Next,
+				*OSDevVec(Click.Stand), *OSDevVec(Player->GetActorLocation())));
+		}
+		FTimerHandle AimHandle;
+		World->GetTimerManager().SetTimer(AimHandle, FTimerDelegate::CreateWeakLambda(World, [World, Job, Click]()
+		{
+			// The camera sits ~1.6 m off the player (dev99): move the player so the camera itself is at the stand, or a
+			// straight-on look at a vertical port comes in at an angle (dev100: up-facing pipe ports' holograms 11-20 m off).
+			// Then update the camera at once: the aim below reads its location, which otherwise stays the old one until the
+			// next frame (dev101: aimed from the old spot, the gun's hit landed 7 m behind the camera).
+			// The offset turns with the view (dev102: moved before turning, the camera ended 2.3 m to the side of a stand
+			// straight above an up port, looking down past the deck's edge): turn first, then move until it's there.
+			if (APlayerController* C0 = World->GetFirstPlayerController(); Click.bCameraOnStand && C0 && C0->PlayerCameraManager && C0->GetPawn())
+			{
+				// The pawn's yaw too: it follows the control yaw on the next tick and swings the camera's offset with it
+				// (dev103: on the stand, 0 cm off, at the aim; 2.3 m off again when the click fired).
+				const FRotator Look = (Click.Point - Click.Stand).Rotation();
+				C0->SetControlRotation(Look);
+				C0->GetPawn()->SetActorRotation(FRotator(0.0, Look.Yaw, 0.0));
+				C0->PlayerCameraManager->UpdateCamera(0.0f);
+				double Left = 0.0;
+				for (int32 Pass = 0; Pass < 4; ++Pass)
+				{
+					const FVector Off = C0->PlayerCameraManager->GetCameraLocation() - Click.Stand;
+					Left = Off.Size();
+					if (Left < 5.0)
+					{
+						break;
+					}
+					C0->GetPawn()->SetActorLocation(C0->GetPawn()->GetActorLocation() - Off, false, nullptr, ETeleportType::TeleportPhysics);
+					C0->PlayerCameraManager->UpdateCamera(0.0f);
+					Left = (C0->PlayerCameraManager->GetCameraLocation() - Click.Stand).Size();
+				}
+				OSDevReport(*GLog, FString::Printf(TEXT("HOOKUP %s click %d try %d: camera put on the stand, %.0f cm off"), *Job->Label, Job->Next, Job->Try, Left));
+			}
+			OSDevAimAt(World, Click.Point);
+			FTimerHandle FireHandle;
+			World->GetTimerManager().SetTimer(FireHandle, FTimerDelegate::CreateWeakLambda(World, [World, Job, Click]()
+			{
+				OSDevAimAt(World, Click.Point);
+				APlayerController* C = World->GetFirstPlayerController();
+				AFGCharacterPlayer* P = C ? Cast<AFGCharacterPlayer>(C->GetPawn()) : nullptr;
+				AFGBuildGun* Gun = P ? P->GetBuildGun() : nullptr;
+				if (!Gun)
+				{
+					Job->Done(nullptr);
+					return;
+				}
+				UFGBuildGunStateBuild* BuildState = Cast<UFGBuildGunStateBuild>(Gun->GetCurrentState());
+				AFGHologram* Hologram = BuildState ? BuildState->GetHologram() : nullptr;
+				const FHitResult& Hit = Gun->GetHitResult();
+				OSDevReport(*GLog, FString::Printf(TEXT("HOOKUP %s click %d try %d: camera %s, aim %s; hit %s (%s at %s), hologram %s, disqualifiers [%s]%s"), *Job->Label, Job->Next, Job->Try,
+					C && C->PlayerCameraManager ? *OSDevVec(C->PlayerCameraManager->GetCameraLocation()) : TEXT("-"), *OSDevVec(Click.Point),
+					*GetNameSafe(Hit.GetActor()), *GetNameSafe(Hit.GetComponent()), Hit.bBlockingHit ? *OSDevVec(Hit.ImpactPoint) : TEXT("-"), *GetNameSafe(Hologram),
+					*OSDevDisqualifiers(Hologram), Click.Expected.IsValid() && Hit.GetActor() != Click.Expected.Get() ? *FString::Printf(TEXT(" AIM MISS (expected %s)"), *GetNameSafe(Click.Expected.Get())) : TEXT("")));
+				if (Click.bCheckSnap && Hologram)
+				{
+					OSDevReport(*GLog, FString::Printf(TEXT("HOOKUP %s click %d try %d: hologram %.0f cm from the port"), *Job->Label, Job->Next, Job->Try,
+						FVector::Distance(Hologram->GetActorLocation(), Click.SnapTo)));
+				}
+				Gun->OnPrimaryFirePressed();
+				FTimerHandle ReleaseHandle;
+				World->GetTimerManager().SetTimer(ReleaseHandle, FTimerDelegate::CreateWeakLambda(World, [World]()
+				{
+					APlayerController* C2 = World->GetFirstPlayerController();
+					AFGCharacterPlayer* P2 = C2 ? Cast<AFGCharacterPlayer>(C2->GetPawn()) : nullptr;
+					if (P2 && P2->GetBuildGun())
+					{
+						P2->GetBuildGun()->OnPrimaryFireReleased();
+					}
+				}), 0.2f, false);
+				++Job->Next;
+				FTimerHandle NextHandle;
+				World->GetTimerManager().SetTimer(NextHandle, FTimerDelegate::CreateWeakLambda(World, [World, Job]() { OSDevClickStep(World, Job); }), 0.8f, false);
+			}), 1.0f, false);
+		}), 0.6f, false);
+	}
+
+	/** One port under test and what was hooked onto it. */
+	struct FOSDevHookup
+	{
+		TWeakObjectPtr<AFGBuildable> Base;
+		TWeakObjectPtr<USceneComponent> Port;
+		FString Label;          // <base class>.<port>
+		bool bPipe = false;
+		bool bInput = false;
+		bool bVertical = false;
+		TWeakObjectPtr<AFGBuildable> Far;    // the container or fluid buffer at the other end
+		TWeakObjectPtr<AFGBuildable> Built;  // the belt, lift or pipe
+		bool bPortConnected = false;
+		FString FarEnd = TEXT("-");
+		double FlowBefore = 0.0;
+		double FlowAfter = 0.0;
+		double StationBefore = 0.0;   // the base's own inventory over the same phase (items, or litres of fluid)
+		double StationAfter = 0.0;
+	};
+
+	/** Everything in an inventory: items, or litres for fluids. */
+	double OSDevInventoryAmount(UFGInventoryComponent* Inventory)
+	{
+		if (!Inventory)
+		{
+			return -1.0;
+		}
+		TArray<FInventoryStack> Stacks;
+		Inventory->GetInventoryStacks(Stacks);
+		double Amount = 0.0;
+		for (const FInventoryStack& Stack : Stacks)
+		{
+			Amount += Stack.NumItems;
+		}
+		return Amount;
+	}
+
+	UClass* OSDevHookupClass(const TCHAR* Path) { return LoadClass<AFGBuildable>(nullptr, Path); }
+
+	/** The station port's partner (the thing on the other side of the connection), or null. */
+	AActor* OSDevPortPartner(USceneComponent* Port)
+	{
+		if (UFGFactoryConnectionComponent* Belt = Cast<UFGFactoryConnectionComponent>(Port))
+		{
+			return Belt->IsConnected() ? Belt->GetConnection()->GetOwner() : nullptr;
+		}
+		if (UFGPipeConnectionComponent* Pipe = Cast<UFGPipeConnectionComponent>(Port))
+		{
+			return Pipe->IsConnected() && Pipe->GetConnection() ? Pipe->GetConnection()->GetOwner() : nullptr;
+		}
+		return nullptr;
+	}
+
+	/** Items in a storage, or m3 in a fluid buffer. */
+	double OSDevHookupAmount(AFGBuildable* Far)
+	{
+		if (AFGBuildableStorage* Storage = Cast<AFGBuildableStorage>(Far))
+		{
+			return OSDevInventoryAmount(Storage->GetStorageInventory());
+		}
+		if (AFGBuildablePipeReservoir* Tank = Cast<AFGBuildablePipeReservoir>(Far))
+		{
+			return Tank->GetFluidContent();
+		}
+		return -1.0;
+	}
+
+	/**
+	 * Every port of every port variant gets what a player would put on it, with the real build gun: a belt (sideways
+	 * ports), a conveyor lift (ports facing up or down) or a pipe, from the port to a storage container or fluid buffer
+	 * (spawned as the far end). HOOKUP lines: built, the station's port connected to it, the far end snapped (or, belts
+	 * only, joined by the test). Then flow: inputs with the bases in load mode and their sources filled (each source must
+	 * drain), outputs in unload mode with the bases' inventories filled (each sink must fill). "HOOKUP DONE" at the end.
+	 */
+	/**
+	 * RELOAD round trip, phase 1 (-OpenStationsReloadPrep, at the end of the port hookup): every base's lift count is
+	 * logged, then the FreightBelow base is stripped of its lifts and port holes, like a base built with v0.1.0 (no holes,
+	 * nothing could connect to those ports), and the world is saved (-OpenStationsShowcaseSave=<name>).
+	 */
+	void OSDevReloadPrep(UWorld* World, const TArray<AFGBuildable*>& Bases, TFunction<void()> Done)
+	{
+		if (!FParse::Param(FCommandLine::Get(), TEXT("OpenStationsReloadPrep")))
+		{
+			Done();
+			return;
+		}
+		for (AFGBuildable* Base : Bases)
+		{
+			if (!IsValid(Base))
+			{
+				continue;
+			}
+			TInlineComponentArray<UFGFactoryConnectionComponent*> Ports(Base);
+			int32 Lifts = 0;
+			for (UFGFactoryConnectionComponent* Port : Ports)
+			{
+				Lifts += Port->IsConnected() && Cast<AFGBuildableConveyorLift>(Port->GetConnection()->GetOwner()) ? 1 : 0;
+			}
+			const bool bStrip = Base->GetClass()->GetName() == TEXT("Build_OS_FreightBelow_C");
+			int32 Holes = 0;
+			if (bStrip)
+			{
+				for (UFGFactoryConnectionComponent* Port : Ports)
+				{
+					if (Port->IsConnected())
+					{
+						if (AFGBuildableConveyorLift* Lift = Cast<AFGBuildableConveyorLift>(Port->GetConnection()->GetOwner()))
+						{
+							IFGDismantleInterface::Execute_Dismantle(Lift);
+						}
+					}
+				}
+				for (TActorIterator<AOSPortHole> It(World); It; ++It)
+				{
+					if (It->GetPort() && It->GetPort()->GetOwner() == Base)
+					{
+						It->Destroy();
+						++Holes;
+					}
+				}
+			}
+			OSDevReport(*GLog, FString::Printf(TEXT("RELOAD PREP %s: %d lift(s) connected%s"), *Base->GetName(), bStrip ? 0 : Lifts,
+				bStrip ? *FString::Printf(TEXT(" (stripped like a v0.1.0 base: %d lift(s) and %d hole(s) removed)"), Lifts, Holes) : TEXT("")));
+		}
+		OSDevSaveIfAsked(World, Done);
+	}
+
+	/**
+	 * RELOAD round trip, phase 2 (-OpenStationsDevReloadCheck, after loading phase 1's save): every vertical belt port of
+	 * an Open Stations base has exactly one port hole (kept from the save, or made on load for the stripped base), and every
+	 * lift connected to such a port is still snapped to that port's hole. reload_test.ps1 compares the lift counts with
+	 * phase 1's RELOAD PREP lines.
+	 */
+	void OSDevReloadCheck(UWorld* World)
+	{
+		TMap<const UFGFactoryConnectionComponent*, int32> HoleCount;
+		TMap<const UFGFactoryConnectionComponent*, AOSPortHole*> HoleOf;
+		int32 AllHoles = 0;
+		int32 Orphans = 0;
+		for (TActorIterator<AOSPortHole> It(World); It; ++It)
+		{
+			++AllHoles;
+			if (const UFGFactoryConnectionComponent* Port = It->GetPort())
+			{
+				HoleCount.FindOrAdd(Port)++;
+				HoleOf.Add(Port, *It);
+			}
+			else
+			{
+				++Orphans;
+			}
+		}
+		int32 Checked = 0;
+		int32 Passed = 0;
+		for (TActorIterator<AFGBuildableTrainPlatform> It(World); It; ++It)
+		{
+			if (!OpenStations::IsOurs(*It))
+			{
+				continue;
+			}
+			TInlineComponentArray<UFGFactoryConnectionComponent*> Ports(*It);
+			int32 Vertical = 0, OneHole = 0, Lifts = 0, Snapped = 0;
+			for (UFGFactoryConnectionComponent* Port : Ports)
+			{
+				if (FMath::Abs(Port->GetComponentRotation().Vector().Z) < 0.5)
+				{
+					continue;
+				}
+				++Vertical;
+				OneHole += HoleCount.FindRef(Port) == 1 ? 1 : 0;
+				AFGBuildableConveyorLift* Lift = Port->IsConnected() ? Cast<AFGBuildableConveyorLift>(Port->GetConnection()->GetOwner()) : nullptr;
+				if (Lift)
+				{
+					++Lifts;
+					AOSPortHole* Hole = HoleOf.FindRef(Port);
+					Snapped += Hole && Lift->GetSnappedPassthroughs().Contains(Hole) ? 1 : 0;
+				}
+			}
+			if (Vertical == 0)
+			{
+				continue;
+			}
+			const bool bPass = OneHole == Vertical && Snapped == Lifts;
+			++Checked;
+			Passed += bPass ? 1 : 0;
+			OSDevReport(*GLog, FString::Printf(TEXT("RELOAD %s %s: %d vertical belt port(s), %d with exactly one hole, %d lift(s) connected, %d snapped to the port's hole"),
+				*It->GetName(), bPass ? TEXT("PASS") : TEXT("FAIL"), Vertical, OneHole, Lifts, Snapped));
+		}
+		OSDevReport(*GLog, FString::Printf(TEXT("RELOAD DONE: %d of %d bases passed; %d port hole(s) in the world, %d without a port"), Passed, Checked, AllHoles, Orphans));
+		UE_LOG(LogOpenStations, Log, TEXT("OPENSTATIONS RELOAD DONE"));
+	}
+
+	void OSDevPortHookup(UWorld* World)
+	{
+		OSDevUnlockTrains(World, *GLog);
+		OSDevUnlockRecipes(World, { TEXT("/Game/FactoryGame/Recipes/Buildings/Recipe_ConveyorBeltMk1.Recipe_ConveyorBeltMk1_C"),
+			TEXT("/Game/FactoryGame/Recipes/Buildings/Recipe_ConveyorLiftMk1.Recipe_ConveyorLiftMk1_C"), TEXT("/Game/FactoryGame/Recipes/Buildings/Recipe_Pipeline.Recipe_Pipeline_C") });
+		FTimerHandle Handle;
+		World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [World]()
+		{
+			AFGCharacterPlayer* Player = OSDevFirstPlayer(World);
+			if (!Player)
+			{
+				OSDevReport(*GLog, TEXT("HOOKUP FAIL: no player"));
+				UE_LOG(LogOpenStations, Log, TEXT("OPENSTATIONS HOOKUP DONE"));
+				return;
+			}
+			if (AFGTimeOfDaySubsystem* Time = AFGTimeOfDaySubsystem::Get(World))
+			{
+				Time->SetDaySeconds(39600.0f);
+			}
+			const FVector Origin(-81600.0, 217477.0, 11492.0);
+			OSDevSpawnPortVariantPad(World, Origin);
+			Player->TeleportTo(Origin + FVector(4000.0, 4000.0, 300.0), FRotator::ZeroRotator);
+			TSharedRef<FOSDevPlan> Plan = MakeShared<FOSDevPlan>();
+			TSharedRef<TArray<AFGBuildable*>> Bases = OSDevAddPortVariantSteps(World, Plan, Origin, TEXT("HOOKUP"));
+			Plan->OnFinished = [World, Bases, Origin](const TArray<FOSDevShot>&)
+			{
+				OSDevOpenPortVariantPads(World, *Bases, TEXT("HOOKUP"));
+				UClass* Container = OSDevHookupClass(TEXT("/Game/FactoryGame/Buildable/Factory/StorageContainerMk1/Build_StorageContainerMk1.Build_StorageContainerMk1_C"));
+				UClass* Tank = OSDevHookupClass(TEXT("/Game/FactoryGame/Buildable/Factory/StorageTank/Build_PipeStorageTank.Build_PipeStorageTank_C"));
+				AFGBuildableSubsystem* Buildables = AFGBuildableSubsystem::Get(World);
+				TSharedRef<TArray<FOSDevHookup>> Hookups = MakeShared<TArray<FOSDevHookup>>();
+				TSharedRef<FOSDevPlan> Hooks = MakeShared<FOSDevPlan>();
+				for (AFGBuildable* Base : *Bases)
+				{
+					const TArray<USceneComponent*> BasePorts = OSDevCargoPorts(Base);
+					for (USceneComponent* Port : BasePorts)
+					{
+						// The port's place along the base (by local X, then height): spreads the far ends so they never overlap.
+						const FVector Mine = Base->GetActorTransform().InverseTransformPosition(Port->GetComponentLocation());
+						int32 Rank = 0;
+						for (const USceneComponent* Other : BasePorts)
+						{
+							const FVector Theirs = Base->GetActorTransform().InverseTransformPosition(Other->GetComponentLocation());
+							Rank += Theirs.X < Mine.X - 1.0 || (FMath::Abs(Theirs.X - Mine.X) <= 1.0 && Theirs.Z < Mine.Z - 1.0) ? 1 : 0;
+						}
+						FOSDevHookup& Hookup = Hookups->AddDefaulted_GetRef();
+						Hookup.Base = Base;
+						Hookup.Port = Port;
+						Hookup.Label = FString::Printf(TEXT("%s.%s"), *Base->GetClass()->GetName(), *Port->GetName());
+						Hookup.bPipe = Cast<UFGPipeConnectionComponentBase>(Port) != nullptr;
+						Hookup.bInput = Hookup.bPipe ? Cast<UFGPipeConnectionComponent>(Port) && Cast<UFGPipeConnectionComponent>(Port)->GetPipeConnectionType() == EPipeConnectionType::PCT_CONSUMER
+							: Cast<UFGFactoryConnectionComponent>(Port)->GetDirection() == EFactoryConnectionDirection::FCD_INPUT;
+						const FVector P = Port->GetComponentLocation();
+						const FVector F = Port->GetForwardVector();
+						Hookup.bVertical = FMath::Abs(F.Z) > 0.7;
+						// The far end, its connection facing back toward the run. Sideways ports: 18 m out, fanned 6 m apart along the
+						// base (a storage container is ~5 m wide: dev95's 8 m runs side by side overlapped and snapped to the wrong
+						// containers). Ports facing up or down: 6, 14, 22 or 30 m along the facing, 2.5 m out to the deck side (+Y,
+						// away from the track), so the far ends stack instead of overlapping.
+						const FVector Out = Base->GetActorRightVector();
+						const FVector Along = Base->GetActorForwardVector();
+						// Vertical ports (dev97: the stacked far ends blocked the first click's ray, and a lift's top can't reach a
+						// container beside it anyway): a pipe runs 6 m along the facing and out to a buffer 8 m + 6 m per rank to
+						// the deck side; a lift goes 6 m along the facing, its top is joined by the test to a container 12 m +
+						// 7 m per rank out (plumbing only: what is tested is the station's end).
+						const FVector LiftTop = P + F * 600.0;
+						// A pipe input facing down takes its source tank 3 m ABOVE the port, not 6 m below it: nothing pushes fluid up
+						// into the station (dev104: FluidUnder/FluidBelow inputs connected, but the tanks below only filled up).
+						const bool bSourceAbove = Hookup.bVertical && Hookup.bPipe && Hookup.bInput && F.Z < 0.0;
+						// Sideways: 10 m out (18 m to dev104, into the next row). Vertical pipes: tanks 8 m out, fanned 6 m apart along
+						// the base (they were 8-26 m out in a stack; the up row's reached the over row's stands, dev104).
+						// 9 m apart for sideways pipe tanks (6 m to dev105: Fluid_C's four buffers stood almost touching).
+						const FVector Fan = Along * ((Rank - 1.5) * (Hookup.bPipe && !Hookup.bVertical ? 900.0 : 600.0));
+						// Lifts at up-facing ports: containers 9 m out, fanned 7 m apart along the base (dev119: stacked 12-33 m out,
+						// the Up row's reached the over-track row 24 m away and blocked its looks at the roof ports).
+						const bool bUpLiftFarEnd = Hookup.bVertical && !Hookup.bPipe && F.Z > 0.0;
+						const FVector C = !Hookup.bVertical ? P + F * 1000.0 + Fan
+							: bSourceAbove ? P + FVector(0.0, 0.0, 300.0) + Out * 800.0 + Fan
+							: Hookup.bPipe ? P + F * 600.0 + Out * 800.0 + Fan
+							: bUpLiftFarEnd ? LiftTop + Out * 900.0 + Along * ((Rank - 1.5) * 700.0)
+							: LiftTop + Out * (1200.0 + Rank * 700.0);
+						const FVector Facing = Hookup.bVertical ? -Out : -F;
+						// Container: the station's inputs take from its Output1 (local (0, 400, 100), facing +Y), its outputs give
+						// to Input0 ((0, -400, 100), facing -Y); buffer: ConnectionAny0 ((0, 200, 175), facing +Y).
+						const bool bUseOutput = Hookup.bPipe || Hookup.bInput;
+						const FVector Local = Hookup.bPipe ? FVector(0.0, 200.0, 175.0) : (bUseOutput ? FVector(0.0, 400.0, 100.0) : FVector(0.0, -400.0, 100.0));
+						const double Yaw = FMath::RadiansToDegrees(FMath::Atan2(Facing.Y, Facing.X)) + (bUseOutput ? -90.0 : 90.0);
+						const FRotator Rotation(0.0, Yaw, 0.0);
+						const FTransform Transform(Rotation, C - Rotation.RotateVector(Local));
+						// Spawned right before this port's hookup (dev98/99: far ends and lift targets spawned up front blocked later
+						// ports' aims).
+						UClass* FarClass = Hookup.bPipe ? Tank : Container;
+						// Where the player stands: in front of a sideways port, or beside a vertical one on the deck side (dev95 stood
+						// over the track and aimed at it); for the far end, beside it.
+						// Vertical ports: 4 m straight along the facing (a little to the deck side), looking at the port.
+						// Lifts at up-facing ports: 3.5 m up and 3.5 m out to the deck side, looking down at the port's hole. The up-facing
+						// ports stand in one row along the base (pairs 2.3 m apart), so a look across the row crosses no neighbour.
+						// dev116: straight above, the lift going up from the hole hit the player (FGCDEncroachingPlayer); dev117/118:
+						// stands along the row looked through the neighbouring port's hole or lift.
+						const bool bLiftUp = Hookup.bVertical && !Hookup.bPipe && F.Z > 0.0;
+						const FVector Stand = bLiftUp ? P + F * 350.0 + Out * 350.0
+							: P + F * 400.0 + (Hookup.bVertical ? FVector::ZeroVector : FVector(0.0, 0.0, 200.0));
+						if (Hookup.bVertical)
+						{
+							// What a player looking straight at the port from 3 m hits: the build gun snaps only from a hit on the base
+							// (dev98: aims at up-facing ports went on to the pad below).
+							FHitResult Hit;
+							FCollisionQueryParams TraceParams(TEXT("OSDevHookupTrace"), true);
+							const bool bHit = World->LineTraceSingleByChannel(Hit, P + F * 300.0, P - F * 300.0, ECC_Visibility, TraceParams);
+							OSDevReport(*GLog, FString::Printf(TEXT("HOOKUP %s: straight at the port from 3 m hits %s"), *Hookup.Label,
+								bHit ? *FString::Printf(TEXT("%s.%s at %.0f cm past the port"), *GetNameSafe(Hit.GetActor()), *GetNameSafe(Hit.GetComponent()), FVector::DotProduct(P - Hit.ImpactPoint, F))
+								: TEXT("nothing within 3 m past it")));
+						}
+						const FVector FarStand = Hookup.bVertical ? (Hookup.bPipe ? C - F * 300.0 + Out * 700.0 : LiftTop - Out * 600.0) : Stand;
+						// The second click: the buffer or container's connection, or (lifts) a target block beside the lift's top: the
+						// lift's height step needs a hit (dev98: aimed at the open air, FGCDInvalidAimLocation).
+						FVector FarAim = C;
+						const FTransform TargetTransform(Base->GetActorRotation(), LiftTop + Out * 600.0 - FVector(0.0, 0.0, 50.0));
+						if (Hookup.bVertical && !Hookup.bPipe)
+						{
+							FarAim = LiftTop + Out * 200.0 - FVector(0.0, 0.0, 50.0);   // the middle of the target block's near face
+						}
+						const int32 Index = Hookups->Num() - 1;
+						const TCHAR* RecipePath = Hookup.bPipe ? TEXT("/Game/FactoryGame/Recipes/Buildings/Recipe_Pipeline.Recipe_Pipeline_C")
+							: Hookup.bVertical ? TEXT("/Game/FactoryGame/Recipes/Buildings/Recipe_ConveyorLiftMk1.Recipe_ConveyorLiftMk1_C")
+							: TEXT("/Game/FactoryGame/Recipes/Buildings/Recipe_ConveyorBeltMk1.Recipe_ConveyorBeltMk1_C");
+						const bool bLift = Hookup.bVertical && !Hookup.bPipe;
+						Hooks->Steps.Add([World, Hookups, Index, P, FarAim, Stand, FarStand, RecipePath, bLift, Buildables, FarClass, Transform, TargetTransform](TFunction<void()> Next)
+						{
+							FOSDevHookup& H = (*Hookups)[Index];
+							if (Buildables && FarClass)
+							{
+								if (AFGBuildable* Far = Buildables->BeginSpawnBuildable(FarClass, Transform))
+								{
+									Far->FinishSpawning(Transform);
+									H.Far = Far;
+								}
+							}
+							TSharedRef<TWeakObjectPtr<AActor>> Target = MakeShared<TWeakObjectPtr<AActor>>();
+							UClass* Foundation = bLift ? LoadClass<AFGBuildable>(nullptr, TEXT("/Game/FactoryGame/Buildable/Building/Foundation/Build_Foundation_8x1_01.Build_Foundation_8x1_01_C")) : nullptr;
+							if (AFGBuildable* Block = Buildables && Foundation ? Buildables->BeginSpawnBuildable(Foundation, TargetTransform) : nullptr)
+							{
+								Block->FinishSpawning(TargetTransform);
+								*Target = Block;
+							}
+							TArray<FOSDevClick> Clicks;
+							FOSDevClick First{ Stand, P, H.Base };
+							if (bLift)
+							{
+								// Lifts reach a vertical belt port through its floor hole (AOSPortHole): aim at the hole's middle.
+								for (TActorIterator<AOSPortHole> It(World); It; ++It)
+								{
+									if (It->GetPort() == H.Port.Get())
+									{
+										First.Point = It->GetActorLocation();
+										First.Expected = *It;
+										break;
+									}
+								}
+								OSDevReport(*GLog, FString::Printf(TEXT("HOOKUP %s: port hole %s"), *H.Label,
+									First.Expected.Get() != H.Base.Get() ? *GetNameSafe(First.Expected.Get()) : TEXT("NONE")));
+							}
+							First.bCheckSnap = true;
+							First.SnapTo = P;
+							First.bCameraOnStand = H.bVertical;
+							Clicks.Add(First);
+							Clicks.Add({ FarStand, FarAim, bLift ? TWeakObjectPtr<AActor>() : TWeakObjectPtr<AActor>(H.Far.Get()) });
+							OSDevGunClicks(World, LoadClass<UFGRecipe>(nullptr, RecipePath), H.Label, MoveTemp(Clicks), [Hookups, Index, Next, Target](AFGBuildable* Built)
+							{
+								if (Target->IsValid())
+								{
+									Target->Get()->Destroy();   // the lift's height target: done with it
+								}
+								FOSDevHookup& Done = (*Hookups)[Index];
+								Done.Built = Built;
+								Done.bPortConnected = Built && Done.Port.IsValid() && OSDevPortPartner(Done.Port.Get()) == Built;
+								if (Built && Done.Far.IsValid())
+								{
+									// The far end: snapped to the container/buffer, or (belts) joined by the test.
+									bool bSnapped = false;
+									UFGFactoryConnectionComponent* OpenEnd = nullptr;
+									if (const AFGBuildableConveyorBase* Conveyor = Cast<AFGBuildableConveyorBase>(Built))
+									{
+										for (UFGFactoryConnectionComponent* End : { Conveyor->GetConnection0(), Conveyor->GetConnection1() })
+										{
+											bSnapped |= End && End->IsConnected() && End->GetConnection()->GetOwner() == Done.Far.Get();
+											if (End && !End->IsConnected())
+											{
+												OpenEnd = End;
+											}
+										}
+										if (!bSnapped && OpenEnd)
+										{
+											TInlineComponentArray<UFGFactoryConnectionComponent*> FarEnds(Done.Far.Get());
+											for (UFGFactoryConnectionComponent* FarEnd : FarEnds)
+											{
+												if (!FarEnd->IsConnected() && FarEnd->GetDirection() != OpenEnd->GetDirection())
+												{
+													OpenEnd->SetConnection(FarEnd);
+													Done.FarEnd = TEXT("joined by the test");
+													break;
+												}
+											}
+										}
+									}
+									else if (const AFGBuildablePipeline* Pipe = Cast<AFGBuildablePipeline>(Built))
+									{
+										for (UFGPipeConnectionComponent* End : { Pipe->GetPipeConnection0(), Pipe->GetPipeConnection1() })
+										{
+											bSnapped |= End && End->IsConnected() && End->GetConnection() && End->GetConnection()->GetOwner() == Done.Far.Get();
+										}
+									}
+									if (bSnapped)
+									{
+										Done.FarEnd = TEXT("snapped");
+									}
+									else if (Done.FarEnd == TEXT("-"))
+									{
+										Done.FarEnd = TEXT("OPEN");
+									}
+								}
+								Next();
+							});
+						});
+					}
+				}
+				Hooks->OnFinished = [World, Hookups, Bases, Origin](const TArray<FOSDevShot>&)
+				{
+					// The player hovers over the middle of the layout while the flow is measured: the rows span ~216 m since dev105,
+					// and the row farthest from where the last hookup left the player never moved fluid (dev105/106/108 Fluid_C,
+					// dev107 reversed: FluidUnderSide), while every row near the player did. The game's own behaviour, not the
+					// stations': dev110's plain buffer-pipe-buffer pairs 253 m from the player lost their fill the same way.
+					if (APlayerController* PC = World->GetFirstPlayerController(); PC && PC->GetPawn())
+					{
+						const FVector Middle = Origin + FVector(2000.0, -3000.0 + 3.0 * OSDevPortVariantRowPitch, 2500.0);
+						PC->GetPawn()->TeleportTo(Middle, FRotator(-60.0, 90.0, 0.0));
+						OSDevReport(*GLog, FString::Printf(TEXT("HOOKUP flow: player held at %s (over the middle row)"), *OSDevVec(PC->GetPawn()->GetActorLocation())));
+					}
+					// Every building powered (the showcase's no-power cheat; a fluid platform pumps only with power: dev96's
+					// fluid outputs never moved), put back at the end.
+					AFGGameState* GameState = World->GetGameState<AFGGameState>();
+					const bool bCheatBefore = GameState && GameState->GetCheatNoPower();
+					if (GameState)
+					{
+						GameState->SetCheatNoPower(true);
+					}
+					// Flow, phase 1: inputs. Bases in load mode; every input's source filled.
+					UClass* Plate = LoadClass<UFGItemDescriptor>(nullptr, TEXT("/Game/FactoryGame/Resource/Parts/SteelPlate/Desc_SteelPlate.Desc_SteelPlate_C"));
+					UClass* Water = LoadClass<UFGItemDescriptor>(nullptr, TEXT("/Game/FactoryGame/Resource/RawResources/Water/Desc_Water.Desc_Water_C"));
+					AFGPipeSubsystem* Pipes = AFGPipeSubsystem::Get(World);
+					for (FOSDevHookup& H : *Hookups)
+					{
+						if (AFGBuildableTrainPlatformCargo* Cargo = Cast<AFGBuildableTrainPlatformCargo>(H.Base.Get()))
+						{
+							Cargo->SetIsInLoadMode(true);
+						}
+						if (!H.bInput || !H.Far.IsValid())
+						{
+							continue;
+						}
+						if (AFGBuildableStorage* Storage = Cast<AFGBuildableStorage>(H.Far.Get()))
+						{
+							Storage->GetStorageInventory()->AddStack(FInventoryStack(100, Plate), true);
+						}
+						else if (AFGBuildablePipeReservoir* Tank = Cast<AFGBuildablePipeReservoir>(H.Far.Get()))
+						{
+							// The fluid type belongs to the pipe network: set it there, then fill the buffer's fluid box.
+							TArray<UFGPipeConnectionComponent*> Ends = Tank->GetPipeConnections();
+							AFGPipeNetwork* Network = Pipes && Ends.Num() > 0 && Ends[0] ? Pipes->FindPipeNetwork(Ends[0]->GetPipeNetworkID()) : nullptr;
+							if (Network)
+							{
+								Network->TrySetFluidDescriptor(Water);
+							}
+							if (FFluidBox* Box = Tank->GetFluidBox())
+							{
+								Box->Content = FMath::Min(Box->MaxContent, 50.0f);
+							}
+						}
+					}
+					// A buffer filled in code shows its content only once the pipe simulation has run (dev95 read 0 right after).
+					FTimerHandle Settle;
+					World->GetTimerManager().SetTimer(Settle, FTimerDelegate::CreateWeakLambda(World, [Hookups]()
+					{
+						for (FOSDevHookup& H : *Hookups)
+						{
+							AFGBuildableTrainPlatformCargo* Cargo = Cast<AFGBuildableTrainPlatformCargo>(H.Base.Get());
+							H.StationBefore = Cargo ? OSDevInventoryAmount(Cargo->GetInventory()) : -1.0;
+							if (H.bInput && H.Far.IsValid())
+							{
+								H.FlowBefore = OSDevHookupAmount(H.Far.Get());
+							}
+							// Pipes: which network each end is on, and its fluid (dev105: Fluid_C's four connected, but its sources read 0
+							// after the fill and nothing flowed either way).
+							if (const AFGBuildablePipeReservoir* Tank = H.bPipe ? Cast<AFGBuildablePipeReservoir>(H.Far.Get()) : nullptr)
+							{
+								AFGPipeSubsystem* PipeSystem = AFGPipeSubsystem::GetPipeSubsystem(Tank->GetWorld());
+								FString Ends;
+								for (const UFGPipeConnectionComponent* End : const_cast<AFGBuildablePipeReservoir*>(Tank)->GetPipeConnections())
+								{
+									const int32 Id = End ? End->GetPipeNetworkID() : -1;
+									AFGPipeNetwork* Net = PipeSystem && End ? PipeSystem->FindPipeNetwork(Id) : nullptr;
+									Ends += FString::Printf(TEXT(" [%s net %d %s, connected %d]"), *GetNameSafe(End), Id,
+										Net ? *GetNameSafe(Net->GetFluidDescriptor().Get()) : TEXT("-"), End && End->IsConnected() ? 1 : 0);
+								}
+								const UFGPipeConnectionComponentBase* Port = Cast<UFGPipeConnectionComponentBase>(H.Port.Get());
+								const UFGPipeConnectionComponent* PortPipe = Cast<UFGPipeConnectionComponent>(Port);
+								OSDevReport(*GLog, FString::Printf(TEXT("HOOKUP %s: tank %s at %s holds %.1f;%s; port net %d"), *H.Label, *Tank->GetName(),
+									*OSDevVec(Tank->GetActorLocation()), OSDevHookupAmount(H.Far.Get()), *Ends, PortPipe ? PortPipe->GetPipeNetworkID() : -1));
+							}
+						}
+					}), 3.0f, false);
+					FTimerHandle InputWait;
+					World->GetTimerManager().SetTimer(InputWait, FTimerDelegate::CreateWeakLambda(World, [World, Hookups, Plate, Water, Bases, bCheatBefore]()
+					{
+						for (FOSDevHookup& H : *Hookups)
+						{
+							AFGBuildableTrainPlatformCargo* InputCargo = Cast<AFGBuildableTrainPlatformCargo>(H.Base.Get());
+							if (H.bInput)
+							{
+								H.StationAfter = InputCargo ? OSDevInventoryAmount(InputCargo->GetInventory()) : -1.0;
+							}
+							if (H.bInput && H.Far.IsValid())
+							{
+								H.FlowAfter = OSDevHookupAmount(H.Far.Get());
+							}
+							// Phase 2: outputs. Unload mode, the bases' inventories filled.
+							if (AFGBuildableTrainPlatformCargo* Cargo = Cast<AFGBuildableTrainPlatformCargo>(H.Base.Get()))
+							{
+								Cargo->SetIsInLoadMode(false);
+							}
+						}
+						TSet<AFGBuildable*> Filled;
+						for (FOSDevHookup& H : *Hookups)
+						{
+							AFGBuildableTrainPlatformCargo* Cargo = Cast<AFGBuildableTrainPlatformCargo>(H.Base.Get());
+							if (Cargo && !Filled.Contains(Cargo) && Cargo->GetInventory())
+							{
+								Filled.Add(Cargo);
+								Cargo->GetInventory()->AddStack(H.bPipe ? FInventoryStack(50000, Water) : FInventoryStack(200, Plate), true);
+							}
+						}
+						for (FOSDevHookup& H : *Hookups)
+						{
+							AFGBuildableTrainPlatformCargo* Cargo = Cast<AFGBuildableTrainPlatformCargo>(H.Base.Get());
+							if (!H.bInput)
+							{
+								H.StationBefore = Cargo ? OSDevInventoryAmount(Cargo->GetInventory()) : -1.0;
+							}
+							if (!H.bInput && H.Far.IsValid())
+							{
+								H.FlowBefore = OSDevHookupAmount(H.Far.Get());
+							}
+						}
+						FTimerHandle OutputWait;
+						World->GetTimerManager().SetTimer(OutputWait, FTimerDelegate::CreateWeakLambda(World, [World, Hookups, Bases, bCheatBefore]()
+						{
+							int32 Built = 0, Connected = 0, Flowed = 0;
+							for (FOSDevHookup& H : *Hookups)
+							{
+								AFGBuildableTrainPlatformCargo* OutputCargo = Cast<AFGBuildableTrainPlatformCargo>(H.Base.Get());
+								if (!H.bInput)
+								{
+									H.StationAfter = OutputCargo ? OSDevInventoryAmount(OutputCargo->GetInventory()) : -1.0;
+								}
+								if (!H.bInput && H.Far.IsValid())
+								{
+									H.FlowAfter = OSDevHookupAmount(H.Far.Get());
+								}
+								const bool bFlow = H.bInput ? H.FlowAfter < H.FlowBefore : H.FlowAfter > H.FlowBefore;
+								Built += H.Built.IsValid() ? 1 : 0;
+								Connected += H.bPortConnected ? 1 : 0;
+								Flowed += H.bPortConnected && bFlow ? 1 : 0;
+								OSDevReport(*GLog, FString::Printf(TEXT("HOOKUP %s (%s, %s) %s: %s, port connected %d, far end %s, %s %.1f -> %.1f, station %.0f -> %.0f"), *H.Label,
+									H.bPipe ? TEXT("pipe") : H.bVertical ? TEXT("lift") : TEXT("belt"), H.bInput ? TEXT("in") : TEXT("out"),
+									H.bPortConnected && bFlow ? TEXT("PASS") : TEXT("FAIL"), H.Built.IsValid() ? *H.Built->GetClass()->GetName() : TEXT("NOT BUILT"),
+									H.bPortConnected ? 1 : 0, *H.FarEnd, H.bInput ? TEXT("source") : TEXT("sink"), H.FlowBefore, H.FlowAfter, H.StationBefore, H.StationAfter));
+							}
+							OSDevReport(*GLog, FString::Printf(TEXT("HOOKUP DONE: %d ports, %d built, %d connected to the port, %d with flow"), Hookups->Num(), Built, Connected, Flowed));
+							if (AFGGameState* State = World->GetGameState<AFGGameState>())
+							{
+								State->SetCheatNoPower(bCheatBefore);
+							}
+							// A look at every variant with its hookups (Hookup_NN): from above on the deck side, and from below for
+							// the bases whose ports face down.
+							FString Directory;
+							if (!FParse::Value(FCommandLine::Get(), TEXT("-OpenStationsShotDir="), Directory))
+							{
+								Directory = FPaths::ProjectSavedDir() / TEXT("OpenStations");
+							}
+							TArray<FOSDevShot> Shots;
+							for (AFGBuildable* Base : *Bases)
+							{
+								if (!IsValid(Base))
+								{
+									continue;
+								}
+								const FVector Middle = Base->GetActorLocation() + Base->GetActorRightVector() * 600.0;
+								FOSDevShot Above;
+								Above.Target = Middle;
+								Above.EyeOffset = Base->GetActorRightVector() * 3200.0 - Base->GetActorForwardVector() * 2200.0 + FVector(0.0, 0.0, 2600.0);
+								Shots.Add(Above);
+								const FString Name = Base->GetClass()->GetName();
+								if (Name.Contains(TEXT("Below")) || (Name.Contains(TEXT("Under")) && !Name.Contains(TEXT("Side"))))
+								{
+									FOSDevShot Under;
+									Under.Target = Middle - FVector(0.0, 0.0, 800.0);
+									Under.EyeOffset = Base->GetActorRightVector() * 2600.0 - Base->GetActorForwardVector() * 1800.0 - FVector(0.0, 0.0, 2400.0);
+									Shots.Add(Under);
+								}
+								OSDevReport(*GLog, FString::Printf(TEXT("HOOKUP shot(s) up to %02d: %s"), Shots.Num() - 1, *Name));
+							}
+							OSDevShoot(World, Shots, Directory, 0, [World, Bases]()
+							{
+								// The reload round trip's phase 1 (only with -OpenStationsReloadPrep), then done.
+								OSDevReloadPrep(World, *Bases, []() { UE_LOG(LogOpenStations, Log, TEXT("OPENSTATIONS HOOKUP DONE")); });
+							}, TEXT("Hookup_"), 2.5f);
+						}), 60.0f, false);
+					}), 60.0f, false);
+				};
+				OSDevRunPlan(World, Hooks);
+			};
+			OSDevRunPlan(World, Plan);
+		}), 3.0f, false);
+	}
+
+	/**
+	 * Film runs render natively: no upscaler, 100% screen percentage, no frame generation (the films
+	 * looked heavily upscaled otherwise; tests may keep whatever the profile has). Through the game's own options, so its handlers
+	 * set the AA method and cvars; each option is read as the type it has (a missing one is left alone). Logs the
+	 * resulting cvars and returns a function that puts the previous values back.
+	 */
+	TFunction<void()> OSDevFilmNativeRendering()
+	{
+		UFGGameUserSettings* Settings = UFGGameUserSettings::GetFGGameUserSettings();
+		if (!Settings)
+		{
+			OSDevReport(*GLog, TEXT("FILM rendering: no game user settings, left as they are"));
+			return []() {};
+		}
+		struct FWanted { const TCHAR* Key; double Value; };
+		static const FWanted Wanted[] = { { TEXT("FG.UpScalingMethod"), 0.0 }, { TEXT("r.ScreenPercentage"), 100.0 }, { TEXT("FG.FrameGeneration"), 0.0 } };
+		TArray<TPair<FString, FVariant>> Old;
+		TArray<FString> Changes;
+		for (const FWanted& Want : Wanted)
+		{
+			const FVariant Before = Settings->GetOptionValue(Want.Key, FVariant());
+			FVariant After;
+			switch (Before.GetType())
+			{
+			case EVariantTypes::Int32: After = FVariant(static_cast<int32>(Want.Value)); Changes.Add(FString::Printf(TEXT("%s %d -> %d"), Want.Key, Before.GetValue<int32>(), After.GetValue<int32>())); break;
+			case EVariantTypes::Bool: After = FVariant(Want.Value != 0.0); Changes.Add(FString::Printf(TEXT("%s %d -> %d"), Want.Key, Before.GetValue<bool>() ? 1 : 0, After.GetValue<bool>() ? 1 : 0)); break;
+			case EVariantTypes::Float: After = FVariant(static_cast<float>(Want.Value)); Changes.Add(FString::Printf(TEXT("%s %.0f -> %.0f"), Want.Key, Before.GetValue<float>(), After.GetValue<float>())); break;
+			default: Changes.Add(FString::Printf(TEXT("%s: no such option (type %d), left alone"), Want.Key, (int32)Before.GetType())); continue;
+			}
+			Old.Emplace(Want.Key, Before);
+			Settings->SetOptionValue(Want.Key, After);
+		}
+		Settings->ApplyChanges();
+		auto Cvar = [](const TCHAR* Name)
+		{
+			const IConsoleVariable* Var = IConsoleManager::Get().FindConsoleVariable(Name);
+			return Var ? Var->GetString() : FString(TEXT("-"));
+		};
+		OSDevReport(*GLog, FString::Printf(TEXT("FILM rendering: %s; now r.ScreenPercentage %s, r.AntiAliasingMethod %s, r.NGX.DLSS.Enable %s, r.FidelityFX.FSR3.Enabled %s"),
+			*FString::Join(Changes, TEXT(", ")), *Cvar(TEXT("r.ScreenPercentage")), *Cvar(TEXT("r.AntiAliasingMethod")), *Cvar(TEXT("r.NGX.DLSS.Enable")),
+			*Cvar(TEXT("r.FidelityFX.FSR3.Enabled"))));
+		return [Old]()
+		{
+			if (UFGGameUserSettings* Back = UFGGameUserSettings::GetFGGameUserSettings())
+			{
+				for (const TPair<FString, FVariant>& Entry : Old)
+				{
+					Back->SetOptionValue(Entry.Key, Entry.Value);
+				}
+				Back->ApplyChanges();
+				OSDevReport(*GLog, FString::Printf(TEXT("FILM rendering: %d option(s) put back"), Old.Num()));
+			}
+		};
+	}
+
 	void OSDevFilm(UWorld* World)
 	{
 		FString Directory;
@@ -2828,13 +4818,15 @@ namespace
 		}
 		OSDevReport(*GLog, FString::Printf(TEXT("FILM into %s"), *Directory));
 		OSDevUnlockTrains(World, *GLog);
+		const TFunction<void()> RestoreRendering = OSDevFilmNativeRendering();
 		FTimerHandle Handle;
-		World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [World, Directory]()
+		World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [World, Directory, RestoreRendering]()
 		{
 			AFGCharacterPlayer* Player = OSDevFirstPlayer(World);
 			if (!Player)
 			{
 				OSDevReport(*GLog, TEXT("FILM FAIL: no player"));
+				RestoreRendering();
 				UE_LOG(LogOpenStations, Log, TEXT("OPENSTATIONS FILM DONE"));
 				return;
 			}
@@ -2874,10 +4866,24 @@ namespace
 				}
 				return Chain;
 			};
+			// -OpenStationsFilmOver / -OpenStationsFilmUnder: over- or under-track bases (an unloading one, then a loading one;
+			// the last only for track slack).
+			const bool bOver = FParse::Param(FCommandLine::Get(), TEXT("OpenStationsFilmOver"));
+			const bool bUnder = FParse::Param(FCommandLine::Get(), TEXT("OpenStationsFilmUnder"));
+			const TCHAR* const Level = bOver ? TEXT("Over") : bUnder ? TEXT("Under") : nullptr;
+			const auto Pieces = [Level](const TCHAR* Kind, const TCHAR* Last) -> TArray<FString>
+			{
+				if (Level)
+				{
+					return { TEXT("Station"), FString(Kind) + TEXT("Out") + Level, FString(Kind) + TEXT("In") + Level, FString(Kind) + Level };
+				}
+				return { TEXT("Station"), FString(Kind) + TEXT("Out"), FString(Kind) + TEXT("In"), FString(Kind) + Last };
+			};
+			const TArray<FString> FreightPieces = Pieces(TEXT("Freight"), TEXT("InBelow")), FluidPieces = Pieces(TEXT("Fluid"), TEXT("InBelow"));
 			const TSharedRef<TArray<AFGBuildable*>> Freight = BuildChain(Origin + FVector(0.0, 0.0, 60.0),
-				{ TEXT("Station"), TEXT("FreightOut"), TEXT("FreightIn"), TEXT("FreightInBelow") });
+				{ *FreightPieces[0], *FreightPieces[1], *FreightPieces[2], *FreightPieces[3] });
 			const TSharedRef<TArray<AFGBuildable*>> Fluid = BuildChain(Origin + FVector(0.0, 5000.0, 60.0),
-				{ TEXT("Station"), TEXT("FluidOut"), TEXT("FluidIn"), TEXT("FluidInBelow") });
+				{ *FluidPieces[0], *FluidPieces[1], *FluidPieces[2], *FluidPieces[3] });
 			// -OpenStationsFilmCrane: crane gantries on both filmed bases of each chain.
 			if (FParse::Param(FCommandLine::Get(), TEXT("OpenStationsFilmCrane")))
 			{
@@ -2895,12 +4901,18 @@ namespace
 					}
 				}
 			}
-			Plan->OnFinished = [World, Directory, Freight, Fluid](const TArray<FOSDevShot>&)
+			Plan->OnFinished = [World, Directory, Freight, Fluid, bUnder, RestoreRendering](const TArray<FOSDevShot>&)
 			{
-				OSDevFilmTrain(World, *Freight, Directory, TEXT("freight"), [World, Directory, Fluid]()
+				if (bUnder)
 				{
-					OSDevFilmTrain(World, *Fluid, Directory, TEXT("fluid"), []()
+					OSDevOpenPits(World, *Freight);
+					OSDevOpenPits(World, *Fluid);
+				}
+				OSDevFilmTrain(World, *Freight, Directory, TEXT("freight"), [World, Directory, Fluid, RestoreRendering]()
+				{
+					OSDevFilmTrain(World, *Fluid, Directory, TEXT("fluid"), [RestoreRendering]()
 					{
+						RestoreRendering();
 						UE_LOG(LogOpenStations, Log, TEXT("OPENSTATIONS FILM DONE"));
 					});
 				});
@@ -2997,6 +5009,13 @@ void OpenStations::Dev::OnClientWorldReady(UWorld* World)
 
 void OpenStations::Dev::OnWorldReady(UWorld* World)
 {
+	if (World && World->GetNetMode() != NM_Client && FParse::Param(FCommandLine::Get(), TEXT("OpenStationsDevReloadCheck")))
+	{
+		// The reload round trip's phase 2: once the loaded save has settled (the bases' next-tick port hole pass included).
+		FTimerHandle ReloadHandle;
+		World->GetTimerManager().SetTimer(ReloadHandle, FTimerDelegate::CreateWeakLambda(World, [World]() { OSDevReloadCheck(World); }), 40.0f, false);
+		UE_LOG(LogOpenStations, Log, TEXT("[Dev] Reload check scheduled in 40 s"));
+	}
 	if (World && World->GetNetMode() != NM_Client && FParse::Param(FCommandLine::Get(), TEXT("OpenStationsDevStatusAfterLoad")))
 	{
 		// Converter tests: once the loaded save has settled, dump every Open Stations buildable and take one
@@ -3024,7 +5043,10 @@ void OpenStations::Dev::OnWorldReady(UWorld* World)
 		UE_LOG(LogOpenStations, Log, TEXT("[Dev] Status after load scheduled in 40 s"));
 	}
 	const bool bFilm = FParse::Param(FCommandLine::Get(), TEXT("OpenStationsDevFilm"));
-	if (!World || World->GetNetMode() == NM_Client || (!bFilm && !FParse::Param(FCommandLine::Get(), TEXT("OpenStationsDevShowcase"))))
+	const bool bPortLook = FParse::Param(FCommandLine::Get(), TEXT("OpenStationsDevPortLook"));
+	const bool bHookup = FParse::Param(FCommandLine::Get(), TEXT("OpenStationsDevPortHookup"));
+	const bool bHoloLook = FParse::Param(FCommandLine::Get(), TEXT("OpenStationsDevHoloLook"));
+	if (!World || World->GetNetMode() == NM_Client || (!bFilm && !bPortLook && !bHookup && !bHoloLook && !FParse::Param(FCommandLine::Get(), TEXT("OpenStationsDevShowcase"))))
 	{
 		return;
 	}
@@ -3036,8 +5058,12 @@ void OpenStations::Dev::OnWorldReady(UWorld* World)
 	bRan = true;
 	// Give the save time to settle (players spawn, managers finish loading) before building.
 	FTimerHandle Handle;
-	World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [World, bFilm]() { bFilm ? OSDevFilm(World) : OSDevShowcase(World); }), 15.0f, false);
-	UE_LOG(LogOpenStations, Log, TEXT("[Dev] %s scheduled in 15 s"), bFilm ? TEXT("Film") : TEXT("Showcase"));
+	World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [World, bFilm, bPortLook, bHookup, bHoloLook]()
+	{
+		bFilm ? OSDevFilm(World) : bPortLook ? OSDevPortLook(World) : bHookup ? OSDevPortHookup(World) : bHoloLook ? OSDevHoloLook(World) : OSDevShowcase(World);
+	}), 15.0f, false);
+	UE_LOG(LogOpenStations, Log, TEXT("[Dev] %s scheduled in 15 s"), bFilm ? TEXT("Film") : bPortLook ? TEXT("Port look") : bHookup ? TEXT("Port hookup")
+		: bHoloLook ? TEXT("Hologram look") : TEXT("Showcase"));
 }
 
 #else

@@ -60,8 +60,9 @@ def verify_piece(piece):
         blueprint = unreal.load_asset(f"{base}/Build_OS_{piece}")
         verify_cargo_ports(piece, cargo, blueprint)
         skeleton = spec.inherited_component(blueprint, "MainMesh_skl").get_editor_property("relative_location")
-        check(near(skeleton.y, spec.CARGO_SKELETON_SHIFT_Y) and near(skeleton.x, 0.0) and near(skeleton.z, 0.0),
-              f"Build_OS_{piece}.MainMesh_skl at {skeleton}, expected Y {spec.CARGO_SKELETON_SHIFT_Y}")
+        want = spec.skeleton_location(piece)
+        check(near(skeleton.x, want[0]) and near(skeleton.y, want[1]) and near(skeleton.z, want[2]),
+              f"Build_OS_{piece}.MainMesh_skl at {skeleton}, expected {want}")
         box = spec.inherited_component(blueprint, spec.CARGO_BOX[cargo[0]])
         check(str(box.get_collision_profile_name()) == "BlockAll", f"Build_OS_{piece}.{spec.CARGO_BOX[cargo[0]]} has no collision")
     if layout_only:
@@ -82,11 +83,12 @@ def verify_cargo_ports(piece, cargo, blueprint):
         template = spec.inherited_component(blueprint, name)
         loc = template.get_editor_property("relative_location")
         rot = template.get_editor_property("relative_rotation")
-        placement = spec.port_placement(direction, index)
+        placement = spec.port_placement(direction, index, kind)
         if placement:
             (x, y, z), rotation = placement
             check(near(loc.x, x) and near(loc.y, y) and near(loc.z, z), f"Build_OS_{piece}.{name} location {loc}")
-            check(near(rot.pitch, rotation["pitch"]), f"Build_OS_{piece}.{name} rotation {rot}")
+            # No rotation: the port keeps vanilla's sideways facing (over/under side ports).
+            check(near(rot.pitch, rotation["pitch"] if rotation else 0.0), f"Build_OS_{piece}.{name} rotation {rot}")
         else:
             check(near(loc.y, spec.SIDE_PORT_Y) and near(rot.pitch, 0.0), f"Build_OS_{piece}.{name} side port at {loc} {rot}")
         # Exact values: the game ignores ports set to Any or Snap Only when it sorts them (see CARGO_LAYOUTS).
@@ -153,6 +155,21 @@ def verify_station_piece(name):
         check(near(ladder.get_editor_property("relative_rotation").yaw, yaw), f"Build_OS_{name}.{ladder_name} yaw")
         check([str(t) for t in ladder.get_editor_property("component_tags")] == [spec.KIT_TAG[kit]], f"Build_OS_{name}.{ladder_name} tags")
         check((ladder.get_collision_enabled() != unreal.CollisionEnabled.NO_COLLISION) == (kit == "S"), f"Build_OS_{name}.{ladder_name} start collision")
+    # Ladder backstops: invisible walls behind each ladder that block players only, switched with their set.
+    for stop_name, location, yaw, extent, kit in spec.ladder_stops_for(name):
+        _, stop = spec.find_subobject(blueprint, stop_name)
+        check(stop is not None and isinstance(stop, unreal.BoxComponent), f"Build_OS_{name} lacks ladder backstop {stop_name}")
+        if stop is None:
+            continue
+        loc = stop.get_editor_property("relative_location")
+        check(near(loc.x, location[0]) and near(loc.y, location[1]) and near(loc.z, location[2]), f"Build_OS_{name}.{stop_name} location {loc}")
+        box = stop.get_editor_property("box_extent")
+        check(near(box.x, extent[0]) and near(box.y, extent[1]) and near(box.z, extent[2]), f"Build_OS_{name}.{stop_name} extent {box}")
+        check([str(t) for t in stop.get_editor_property("component_tags")] == [spec.KIT_TAG[kit]], f"Build_OS_{name}.{stop_name} tags")
+        check(stop.get_collision_response_to_channel(unreal.CollisionChannel.ECC_PAWN) == unreal.CollisionResponseType.ECR_BLOCK
+              and stop.get_collision_response_to_channel(unreal.CollisionChannel.ECC_VISIBILITY) == unreal.CollisionResponseType.ECR_IGNORE,
+              f"Build_OS_{name}.{stop_name} responses (want: block pawns only)")
+        check((stop.get_collision_enabled() != unreal.CollisionEnabled.NO_COLLISION) == (kit == "S"), f"Build_OS_{name}.{stop_name} start collision")
     # Lights: a fixture and a spot light per anchor, tagged with their set and OSLight; spots start off, no shadows.
     light_names = spec.light_component_names(name)
     for (fixture_name, spot_name), (location, kit) in zip(light_names, spec.light_anchors(name)):
@@ -191,7 +208,7 @@ def verify_station_piece(name):
             check(tags == ([spec.KIT_TAG[kit]] if kit else []), f"Build_OS_{name}.{component} tags {tags}")
     # No leftovers from an older layout (the content folder persists between builds).
     expected = (set(spec.kit_component_names(name)) | {p[0] for p in points} | {n for pair in light_names for n in pair}
-                | {ladder[0] for ladder in spec.ladders_for(name)})
+                | {ladder[0] for ladder in spec.ladders_for(name)} | {stop[0] for stop in spec.ladder_stops_for(name)})
     sds = unreal.get_engine_subsystem(unreal.SubobjectDataSubsystem)
     lib = unreal.SubobjectDataBlueprintFunctionLibrary
     for handle in sds.k2_gather_subobject_data_for_blueprint(blueprint)[1:]:
@@ -221,16 +238,33 @@ def verify_base_slots():
             check(not sockets, f"Build_OS_{piece} still has factory leg sockets {sockets}")
         _, deck = spec.find_subobject(blueprint, "Deck") if blueprint else (None, None)
         mesh = deck.get_editor_property("static_mesh") if deck else None
-        check(mesh is not None and mesh.get_name() == f"SM_OS_{spec.DECK_SLICE[piece]}", f"Build_OS_{piece} deck mesh is {mesh}")
+        if piece in spec.VERTICAL:
+            # Over/under: no deck, the 8 m frame instead (frame-only under bases: rails on the ground, no posts).
+            check(deck is None, f"Build_OS_{piece} has a deck")
+            posts = len(spec.frame_posts(piece))
+            for name in [f"FramePost{i}" for i in range(posts)] + ["FrameRail0", "FrameRail1"]:
+                _, part = spec.find_subobject(blueprint, name) if blueprint else (None, None)
+                check(part is not None and part.get_editor_property("static_mesh") is not None, f"Build_OS_{piece} lacks {name}")
+            for name in [f"FramePost{i}" for i in range(posts, 4)]:
+                _, part = spec.find_subobject(blueprint, name) if blueprint else (None, None)
+                check(part is None, f"Build_OS_{piece} has {name}, expected {posts} posts")
+            _, rail = spec.find_subobject(blueprint, "FrameRail1") if blueprint else (None, None)
+            if rail is not None:
+                at = rail.get_editor_property("relative_location")
+                check(near(at.z, spec.frame_rail_z(piece)) and near(rail.get_editor_property("relative_scale3d").x, spec.VERTICAL_BEAM_SCALE),
+                      f"Build_OS_{piece}.FrameRail1 at {at}")
+        else:
+            check(mesh is not None and mesh.get_name() == f"SM_OS_{spec.DECK_SLICE[piece]}", f"Build_OS_{piece} deck mesh is {mesh}")
         # Stations: the name sign's parts and the wire point on its outlet (vanilla's is in mid-air over our deck).
-        if blueprint and piece in ("Station", "StationRight"):
+        if blueprint and piece in ("Station", "StationRight", "StationOver", "StationUnder"):
             for name in ("NameSign", "NameSignLeg0", "NameSignLeg1", "PowerOutlet"):
                 _, part = spec.find_subobject(blueprint, name)
                 check(part is not None and part.get_editor_property("static_mesh") is not None, f"Build_OS_{piece} lacks {name}")
             side = spec.DECK_SIDE.get(piece, 1.0)
             power = spec.inherited_component(blueprint, "PowerConnection")
             at = power.get_editor_property("relative_location")
-            check(near(at.x, side * spec.SIGN_LEGS_X[-1]) and near(at.y, side * spec.SIGN_Y) and near(at.z, spec.OUTLET_Z + spec.OUTLET_WIRE),
+            sign_y, floor, legs_x = spec.sign_layout(piece)
+            check(near(at.x, side * legs_x[-1]) and near(at.y, side * sign_y) and near(at.z, spec.OUTLET_Z + floor - spec.DECK_TOP + spec.OUTLET_WIRE),
                   f"Build_OS_{piece} power connection at {at}")
             links = power.get_editor_property("m_max_num_connection_links")
             check(links == spec.OUTLET_LINKS, f"Build_OS_{piece} takes {links} power lines, expected {spec.OUTLET_LINKS}")
@@ -243,6 +277,34 @@ def verify_base_slots():
                       f"Build_OS_{piece} lacks {housing_name} at X {x}")
             else:
                 check(housing is None, f"Build_OS_{piece} has {housing_name} but no top ports")
+        # Under-track cargo bases: the pit floor's collision box.
+        if cargo and cargo[2] in spec.VERTICAL_DIRECTIONS and blueprint:
+            _, pit_floor = spec.find_subobject(blueprint, "PitFloor")
+            if spec.vertical_level(cargo[2]) == "Under":
+                check(pit_floor is not None and near(pit_floor.get_editor_property("relative_location").z, spec.PIT_FLOOR_Z - spec.PIT_FLOOR_THICK * 0.5),
+                      f"Build_OS_{piece} lacks the pit floor's collision")
+            else:
+                check(pit_floor is None, f"Build_OS_{piece} has a pit floor but no pit")
+        # Port housings (vanilla factory port meshes by reference, no collision): every port of the vertical bases, the
+        # Below bases' and the Up bases' middle two; none on the others, and no hole frames left from dev91.
+        holes = spec.port_frames(*cargo) if cargo else []
+        for hole_name, mesh_path, location, rotation in holes:
+            _, hole = spec.find_subobject(blueprint, hole_name) if blueprint else (None, None)
+            check(hole is not None, f"Build_OS_{piece} lacks {hole_name}")
+            if hole is None:
+                continue
+            mesh = hole.get_editor_property("static_mesh")
+            check(mesh is not None and mesh.get_path_name().split(".")[0] == mesh_path, f"Build_OS_{piece}.{hole_name} mesh {mesh}")
+            loc = hole.get_editor_property("relative_location")
+            rot = hole.get_editor_property("relative_rotation")
+            check(near(loc.x, location[0]) and near(loc.y, location[1]) and near(loc.z, location[2]), f"Build_OS_{piece}.{hole_name} location {loc}")
+            check(all(near((getattr(rot, a) - rotation[a] + 540.0) % 360.0 - 180.0, 0.0) for a in ("roll", "pitch", "yaw")), f"Build_OS_{piece}.{hole_name} rotation {rot}")
+            check(hole.get_collision_enabled() == unreal.CollisionEnabled.NO_COLLISION, f"Build_OS_{piece}.{hole_name} collides")
+        if blueprint:
+            names = {h[0] for h in holes}
+            for stray_name in [f"PortHole{i}" for i in range(4)] + [f"PortMouth{i}" for i in range(4) if f"PortMouth{i}" not in names]:
+                _, stray = spec.find_subobject(blueprint, stray_name)
+                check(stray is None, f"Build_OS_{piece} has a stale {stray_name}")
 
 
 def verify_placeholder_meshes():

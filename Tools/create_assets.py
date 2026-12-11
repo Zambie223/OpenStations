@@ -19,6 +19,7 @@ The bases still use the vanilla meshes (placeholders until the remix in Phase 4)
 referenced, never copied. Everything is updated in place, so re-running is safe.
 """
 import builtins
+import math
 
 import unreal
 
@@ -55,7 +56,65 @@ def vanilla(name):
 CARGO_LAYOUTS = {"": (True, True, False, False), "In": (True, True, True, True), "Out": (False, False, False, False)}
 # Port directions. Side: vanilla's ports on the deck's outer face (moved with the cut strip, SIDE_PORT_Y). Below: under
 # the deck, facing down, so lifts and pipes come up from below and platforms can sit side by side. Up: facing up.
-CARGO_DIRECTIONS = ("", "Below", "Up")
+CARGO_DIRECTIONS = ("", "Below", "Up", "Over", "Under", "OverSide", "UnderSide")
+# Over/under bases: 8 m wide (one foundation), the box centred over the track on a frame or under it in a pit, ports on
+# top / underneath. The box hangs from the crane skeleton, so the skeleton moves: unmoved (with the one-sided bases'
+# -400) the box is at base Y 390..1062, Z 266..899; these put it at Y -336..336 and Z 966..1599 (over) or Z -654..-21
+# (under). Over: the cargo loader's hatch shuts against the box's bottom rails (Z 1007), and the hatch's folded leaves
+# and the hoisted container clear every train below (OSCargoSlideComponent.cpp).
+# The Side variants (OverSide, UnderSide) have their ports on the box's +Y side instead (VERTICAL_SIDE_PORT_*).
+VERTICAL_DIRECTIONS = ("Over", "Under", "OverSide", "UnderSide")
+
+
+def vertical_level(direction):
+    """"Over" or "Under" for an over/under port direction (the box's level; the Side variants share it)."""
+    return "Over" if direction.startswith("Over") else "Under"
+
+
+VERTICAL_SKELETON = {"Over": (0.0, -1126.0, 700.0), "Under": (0.0, -1126.0, -920.0)}
+# Top/bottom ports along the track: the port housings (2.27 m along X here) stay on the box's lid (|X| < 730) with 14 cm
+# between neighbours (dev93: at +-686 the outer ones reached +-799 and hung off the box's ends).
+VERTICAL_PORT_X = (-600.0, -360.0, 360.0, 600.0)
+# The surfaces the top/bottom ports come through (without them nothing marked the ports, the
+# over ones floated 55 cm above the box and the under ones hung inside the pit, where the lowered car goes): the over
+# box's lid top (OSCargoSlideOver.cpp: box frame Z 1560, lid centre +10, 31 thick) and the pit floor's underside
+# (OSCargoSlideUnder.cpp: PitFloorZ -1000, FloorThick 100). The port housing's origin plane goes there, the port at
+# its mouth (PORT_MOUTH out).
+VERTICAL_PORT_Z = {"Over": 1585.5, "Under": -1100.0}
+VERTICAL_HALF_WIDTH = 400.0
+# Side ports: all four on the box's +Y side, facing out (the vanilla ports' own facing, as on the side-port bases), at
+# the mouth of a port housing on the box's side or the pit's long wall (Y 340..380), at the 8 m lane's edge. A
+# neighbouring over/under base fills that edge, so these only work at the end of a row or next to a gap (turn the base
+# around for the other side). X clear of the frame's posts; Z: the over box's lower part / the pit's.
+VERTICAL_SIDE_PORT_X = (-600.0, -300.0, 300.0, 600.0)
+# The housings' origin plane (PORT_HOUSINGS): their backs reach 1 m in, so 16 cm out from the box's side face (Y 336:
+# the back at 252, a stowed tank's side) and 5 cm out from the pit wall's outer face (Y 380: the back at 285, clear of
+# the lowered car's side at 280). Ports at the mouth, up to 38 cm past the lane edge (side variants: row ends only).
+VERTICAL_SIDE_PORT_Y = {"Over": 352.0, "Under": 385.0}
+VERTICAL_SIDE_PORT_Z = {"Over": 1200.0, "Under": -400.0}
+# Port housings (they replace the earlier hole frames): vanilla's factory port meshes,
+# as on machines, by reference, no collision. Belts: SM_Input_01 / SM_Output_01 by the port's direction (their paint
+# areas tell inputs from outputs); pipes: SM_Pipe_InPut_01 (vanilla has one pipe port mesh). Measured (OSAssetTool):
+# the belt housings are 2.18 m wide, Z 55..282 over their origin, Y -100..38 (the mouth at +Y, the back 1 m behind the
+# origin plane); the pipe port a 2 m ring around its origin, Y -84..53. The housing's origin plane goes on the surface,
+# the port at its mouth; a belt runs 35 cm under the opening's middle (as vanilla's conveyor wall hole), a lift or pipe
+# through the middle.
+PORT_HOUSINGS = {"Freight": ("/Game/FactoryGame/Buildable/Factory/FactoryInputs/Mesh/SM_Input_01",
+                             "/Game/FactoryGame/Buildable/Factory/FactoryInputs/Mesh/SM_Output_01"),
+                 "Fluid": ("/Game/FactoryGame/Buildable/Factory/FactoryInputs/Mesh/SM_Pipe_InPut_01",
+                           "/Game/FactoryGame/Buildable/Factory/FactoryInputs/Mesh/SM_Pipe_InPut_01")}
+PORT_MOUTH = {"Freight": 38.0, "Fluid": 53.0}
+PIT_FLOOR_Z, PIT_FLOOR_THICK = -1000.0, 100.0        # OSCargoSlideUnder.cpp PitFloorZ, FloorThick       # the mouth's distance in front of the origin plane (local +Y)
+PORT_OPENING_Z = {"Freight": 168.5, "Fluid": 0.0}   # the opening's middle over the origin (local Z)
+BELT_DROP = 35.0                                    # a sideways belt's connection under the opening's middle
+# The frame (spike: whole vanilla beams by reference, SM_Beam_01 = 1 m square): posts at the corners of the 8 m x 16 m
+# footprint, beams along the track on top (over) or at the pit's rim (under). 60 cm thick (VERTICAL_BEAM_SCALE), so the
+# posts stay inside the footprint (X 740..800, Y 340..400): the spike's 1.5 m posts reached X 845, into the next base's.
+VERTICAL_POST_X = 770.0
+VERTICAL_POST_Y = 370.0
+VERTICAL_BEAM_SCALE = 0.6
+VERTICAL_FRAME_Z = {"Over": (0.0, 1680.0), "Under": (-950.0, 0.0)}
+VERTICAL_POWER = {"Over": (VERTICAL_POST_X, VERTICAL_POST_Y, 300.0), "Under": (VERTICAL_POST_X, VERTICAL_POST_Y, 40.0)}
 SIDE_PORT_Y = 1200.0  # vanilla's side ports sit at Y 1600 facing +Y; they move with the cut strip (shifted -400)
 BELOW_Z = -100.0
 BELOW_ROWS_Y = (700.0, 1100.0)  # inside the one-sided deck (Y 290..1314); inputs at X -300, outputs at X +300 (as vanilla)
@@ -82,13 +141,60 @@ CARGO_PORTS = {"Freight": ("Input0", "Input1", "Output0", "Output1"),
                "Fluid": ("PipeFactoryInput0", "PipeFactoryInput1", "PipeFactoryOutput0", "PipeFactoryOutput1")}
 
 
-def port_placement(direction, index):
+def port_placement(direction, index, kind="Freight"):
     """(location, rotation) of port number <index> for a port direction, or None for side ports (Y moved only)."""
     if direction == "Below":
         return (-300.0 if index < 2 else 300.0, BELOW_ROWS_Y[index % 2], BELOW_Z), FACING_DOWN
     if direction == "Up":
         return (UP_X[index], UP_Y, UP_Z), FACING_UP
+    if direction in VERTICAL_DIRECTIONS:
+        level = vertical_level(direction)
+        if direction.endswith("Side"):
+            # At the housing's mouth, out from the surface (VERTICAL_SIDE_PORT_Y).
+            return (VERTICAL_SIDE_PORT_X[index], VERTICAL_SIDE_PORT_Y[level] + PORT_MOUTH[kind], VERTICAL_SIDE_PORT_Z[level]), None  # vanilla facing
+        out = PORT_MOUTH[kind] if level == "Over" else -PORT_MOUTH[kind]
+        return (VERTICAL_PORT_X[index], 0.0, VERTICAL_PORT_Z[level] + out), FACING_UP if level == "Over" else FACING_DOWN
     return None
+
+
+def rotator_from_yz(y_axis, z_axis):
+    """Rotation keywords turning local +Y onto y_axis and +Z onto z_axis (UE's FRotationMatrix::MakeFromYZ, then
+    FMatrix::Rotator, for unit, perpendicular axes)."""
+    x_axis = (y_axis[1] * z_axis[2] - y_axis[2] * z_axis[1], y_axis[2] * z_axis[0] - y_axis[0] * z_axis[2], y_axis[0] * z_axis[1] - y_axis[1] * z_axis[0])
+    pitch = math.atan2(x_axis[2], math.hypot(x_axis[0], x_axis[1]))
+    yaw = math.atan2(x_axis[1], x_axis[0])
+    y0 = (-math.sin(yaw), math.cos(yaw), 0.0)
+    roll = math.atan2(sum(a * b for a, b in zip(z_axis, y0)), sum(a * b for a, b in zip(y_axis, y0)))
+    return dict(roll=round(math.degrees(roll), 4), pitch=round(math.degrees(pitch), 4), yaw=round(math.degrees(yaw), 4))
+
+
+def port_frames(kind, layout, direction):
+    """[(component name, mesh path, location, rotation keywords)] of a base's port housings (PORT_HOUSINGS): every port
+    of the vertical bases (origin plane on the surface, the port at the mouth); on the shipped Below and Up bases the
+    ports stay where v0.1.0 put them (belts already built on them) and the housing is fitted behind them: Below, hanging
+    under the deck (its back 38 cm into it); Up, under the two middle ports, its back in the raised block (the outer two
+    keep their housing posts)."""
+    if direction not in VERTICAL_DIRECTIONS and direction not in ("Below", "Up"):
+        return []
+    out = []
+    for index in range(4):
+        (x, y, z), _ = port_placement(direction, index, kind)
+        if direction == "Up" and abs(x) >= 575.0:
+            continue
+        if direction.endswith("Side"):
+            facing, up = (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)
+        elif direction in ("Over", "Up"):
+            facing, up = (0.0, 0.0, 1.0), (1.0, 0.0, 0.0)
+        else:
+            facing, up = (0.0, 0.0, -1.0), (1.0, 0.0, 0.0)
+        right = (facing[1] * up[2] - facing[2] * up[1], facing[2] * up[0] - facing[0] * up[2], facing[0] * up[1] - facing[1] * up[0])
+        # The port in the housing's frame: at the mouth, in the opening (a sideways belt 35 cm under its middle).
+        local = (0.0, PORT_MOUTH[kind], PORT_OPENING_Z[kind] - (BELT_DROP if kind == "Freight" and direction.endswith("Side") else 0.0))
+        offset = [local[0] * right[i] + local[1] * facing[i] + local[2] * up[i] for i in range(3)]
+        mesh = PORT_HOUSINGS[kind][0 if CARGO_LAYOUTS[layout][index] else 1]
+        out.append((f"PortMouth{index}", mesh,
+                    (round(x - offset[0], 3), round(y - offset[1], 3), round(z - offset[2], 3)), rotator_from_yz(facing, up)))
+    return out
 
 
 CARGO_VANILLA = {"Freight": ("Build_TrainDockingStation", "Desc_TrainDockingStation", "Recipe_TrainDockingStation"),
@@ -101,14 +207,21 @@ def cargo_texts(kind, layout, direction):
     """(display name, description). Mixed: the menu entry, which also names the build modes."""
     noun, cars, port = CARGO_WORDS[kind]
     display = {"": f"{noun} Base", "In": f"{noun} Loading Base", "Out": f"{noun} Unloading Base"}[layout]
-    display += {"": "", "Below": " (Ports Below)", "Up": " (Ports Above)"}[direction]
+    display += {"": "", "Below": " (Ports Below)", "Up": " (Ports Above)", "Over": " (Over Track)", "Under": " (Under Track)",
+                "OverSide": " (Over Track, Side Ports)", "UnderSide": " (Under Track, Side Ports)"}[direction]
     what = {"": f"Loads and unloads {cars}.",
             "In": f"Loads {cars} from four {port} inputs. Always loads: it has no outputs.",
             "Out": f"Unloads {cars} to four {port} outputs. Always unloads: it has no inputs."}[layout]
     where = {"": f"{port.capitalize()} ports on the side.",
              "Below": f"{port.capitalize()} ports underneath, so platforms can sit side by side.",
              "Up": f"{port.capitalize()} ports facing up along the outer edge, for "
-                   f"{'lifts' if port == 'belt' else 'pipes'} coming down from above."}[direction]
+                   f"{'lifts' if port == 'belt' else 'pipes'} coming down from above.",
+             "Over": f"One foundation wide: the box stands over the track, {port} ports on its top.",
+             "Under": f"One foundation wide: the car is lowered into a pit under the track, {port} ports underneath.",
+             "OverSide": f"One foundation wide: the box stands over the track, {port} ports on one side at the base's "
+                         f"edge. Only usable at the end of a row or next to a gap.",
+             "UnderSide": f"One foundation wide: the car is lowered into a pit under the track, {port} ports on one side at the "
+                          f"base's edge, below the floor. Only usable at the end of a row or next to a gap."}[direction]
     hint = (" Use the build mode key for a loading-only (four inputs) or unloading-only (four outputs) version."
             if layout == "" else "")
     return display, f"{what} {where}{hint}"
@@ -135,14 +248,41 @@ for _kind, _vanilla in CARGO_VANILLA.items():
             (LAYOUT_ONLY if _layout else CARGO_PIECES[_kind]).append(_name)
 PIECES["Empty"] = ("Build_TrainPlatformEmpty", "Desc_TrainPlatformEmpty", "Recipe_TrainPlatformEmpty", "Empty Platform Base",
                    "A platform with no function, to fill gaps in a station.", None, 5)
+# Over/under station and empty bases: the frame only (no box), one foundation wide, to line up with the over/under cargo
+# bases. The station keeps its name sign and power outlet, on the frame's +Y side. The under ones have no pit (nothing to
+# lower): the frame's rails lie on the ground, and they claim no room below it.
+VERTICAL_PLAIN = {}
+for _base, _order, _what in (("Station", 0.6, "Trains stop here and it powers the track. The name sign and power outlet "
+                                              "stand at its edge."),
+                             ("Empty", 5.1, "A platform with no function, to fill gaps in a station.")):
+    for _index, _level in enumerate(("Over", "Under")):
+        _where = ("a frame over the track, to line up with over-track bases" if _level == "Over"
+                  else "a frame at the track's edges, to line up with under-track bases")
+        PIECES[f"{_base}{_level}"] = (*PIECES[_base][:3], f"{PIECES[_base][3]} ({_level} Track)",
+                                      f"One foundation wide: {_where}. {_what}", None, _order + 0.1 * _index)
+        VERTICAL_PLAIN[f"{_base}{_level}"] = _level
 CARGO = tuple(CARGO_PIECES["Freight"] + CARGO_PIECES["Fluid"] + LAYOUT_ONLY)
+# Over/under bases (no side deck, no gantry): the cargo ones, then the frame-only ones.
+VERTICAL_CARGO = tuple(name for name in CARGO if PIECES[name][5][2] in VERTICAL_DIRECTIONS)
+VERTICAL = VERTICAL_CARGO + tuple(VERTICAL_PLAIN)
+
+
+def piece_level(piece):
+    """"Over" / "Under" for an over/under base."""
+    return VERTICAL_PLAIN[piece] if piece in VERTICAL_PLAIN else vertical_level(PIECES[piece][5][2])
+
+
+def skeleton_location(piece):
+    """Where a cargo base's crane skeleton (and the box on it) sits."""
+    direction = PIECES[piece][5][2]
+    return VERTICAL_SKELETON[vertical_level(direction)] if direction in VERTICAL_DIRECTIONS else (0.0, CARGO_SKELETON_SHIFT_Y, 0.0)
 
 # Our schematic -> pieces it unlocks. Must match OpenStations::UnlockRules (OpenStationsConstants.h).
 SCHEMATICS = {
-    "Station": ("Station Base", ["Station", "StationRight"]),
+    "Station": ("Station Base", ["Station", "StationRight", "StationOver", "StationUnder"]),
     "Freight": ("Freight Bases", CARGO_PIECES["Freight"]),
     "Fluid": ("Fluid Freight Bases", CARGO_PIECES["Fluid"]),
-    "Empty": ("Empty Platform Base", ["Empty"]),
+    "Empty": ("Empty Platform Base", ["Empty", "EmptyOver", "EmptyUnder"]),
 }
 
 # ---- Phase 3: gantries, walkway, end stops ----------------------------------------------------------------------
@@ -189,14 +329,16 @@ BASE_GANTRY_SLOT = {"Station": (972.0, 0.0), "StationRight": (972.0, 0.0), "Empt
 
 
 def has_gantry_slot(piece):
-    """Bases with ports above take no gantry."""
-    return not (piece in PIECES and len(PIECES[piece]) > 5 and PIECES[piece][5] and PIECES[piece][5][2] == "Up")
+    """Bases with ports above take no gantry, nor do over/under bases (no deck beside the track)."""
+    if piece in VERTICAL_PLAIN:
+        return False
+    return not (piece in PIECES and len(PIECES[piece]) > 5 and PIECES[piece][5] and PIECES[piece][5][2] in ("Up",) + VERTICAL_DIRECTIONS)
 WALKWAY_ON_GANTRY = (0.0, -372.0, 0.0)  # a walkway's pivot relative to its gantry's pivot (Modular Stations 2.0)
 
 # One-sided bases (Modular Stations 2.0 geometry, measured in survey s2): the track at Y=0, the deck from the track's
 # edge (Y 290) out to Y 1314, on +Y, or -Y for the mirrored station. Back to back, two bases' tracks are 8 m apart.
 DECK_SIDE = {"StationRight": -1.0}  # default +1
-ONE_SIDED = ("Station", "StationRight", "Empty") + CARGO
+ONE_SIDED = ("Station", "StationRight", "Empty") + tuple(name for name in CARGO if name not in VERTICAL)
 # Deck asset per base: the shipped slab, which OSRuntimeSlice.cpp fills at load. Already in the base's frame. Empty uses
 # the station deck.
 DECK_SLICE = {"Station": "Deck_Station", "StationRight": "Deck_StationRight", "Empty": "Deck_Station",
@@ -252,6 +394,10 @@ OUTLET_MESH = f"{GAME}/Buildable/Factory/PowerPoleWall/Mesh/SM_PowerPoleWall_MK1
 OUTLET_Z = SIGN_CENTRE_Z + SIGN_BOARD_HALF - 11.0   # its wall face is at mesh X 11; pitched up, that is its foot
 OUTLET_WIRE = 80.0                     # the vanilla wall outlet's wire point, along mesh X
 OUTLET_LINKS = 4                       # as the vanilla Mk.1 wall outlet (vanilla stations: 1, or 2 with daisy chaining)
+# Over/under stations: the sign and its outlet stand low at the +Y edge, in line with the frame's posts (Y 340..400; a
+# freight car reaches Y 280), so the outlet stays in reach: on the ground (over) or on the ground rail (under, top Z 60).
+VERTICAL_SIGN_FLOOR = {"Over": 0.0, "Under": 60.0}
+VERTICAL_SIGN_LEGS_X = (220.0, 620.0)  # 1 m in from the deck layout: the board (X 163..677) and outlet clear the posts (X 740)
 
 
 # Slot yaw: the game's attachment snapping turns the snapping piece to face AGAINST the slot (its yaw = slot yaw + 180,
@@ -420,6 +566,32 @@ def ladders_for(name):
     out = [(f"KitLadder{kit}0", location, LADDER_YAW, LADDER_SCALE, kit) for kit, location in WALKWAY_LADDERS.items()]
     location, yaw, scale = BACK_LADDER_BOX
     out += [(f"KitLadder{kit}1", location, yaw, scale, kit) for kit in CARGO_WALKWAY_KITS]
+    return out
+
+
+# Ladder backstops: the game's ladder movement (PhysLadder, disassembled) keeps a climber on the ladder's line only
+# sideways; along the wall direction it leaves them to whatever is behind the ladder (vanilla: its tower wall, right
+# there). Ours had a gap or nothing (dev88 trace): on the walkway ladders the climber hung 61 cm behind the line, against
+# the gantry, and hit the walkway floor beside its opening; up the cargo bases' back wall they slid off onto the outer
+# wall's top (Z 857) on the way to the catwalk (1400). So each ladder gets an invisible wall that blocks players only,
+# set in the ladder box's own frame (+X = the wall direction): (front face behind the line, from U, to U, half width),
+# U from the box's centre.
+LADDER_STOP_THICKNESS = 10.0
+LADDER_STOPS = {"0": (45.0, -352.0, 250.0, 60.0),    # walkway ladders (S, C): box bottom to 30 cm under the floor (U +280)
+                "1": (54.0, 87.0, 680.0, 50.0)}      # back ladder: in line with the outer wall, from under its top (base Z
+                                                     # 797) to under the catwalk floor (1390); box centre base Z 710
+
+
+def ladder_stops_for(name):
+    """[(component name, location, yaw, half extent, kit)] of a piece's ladder backstops (UBoxComponents)."""
+    out = []
+    for ladder_name, (x, y, z), yaw, _, kit in ladders_for(name):
+        front, low, high, half_width = LADDER_STOPS[ladder_name[-1]]
+        depth = front + LADDER_STOP_THICKNESS * 0.5
+        turn = math.radians(yaw)
+        location = (x + depth * math.cos(turn), y + depth * math.sin(turn), z + (low + high) * 0.5)
+        out.append((ladder_name.replace("KitLadder", "KitLadderStop"), location, yaw,
+                    (LADDER_STOP_THICKNESS * 0.5, half_width, (high - low) * 0.5), kit))
     return out
 
 
@@ -610,15 +782,45 @@ def add_component(blueprint, name, component_class):
     return template
 
 
-def add_station_sign(blueprint, side):
-    """The name sign and the power outlet on a station's deck (side: 1, or -1 for the deck on -Y)."""
-    sign_x = sum(SIGN_LEGS_X) / len(SIGN_LEGS_X)
-    outlet_x = SIGN_LEGS_X[-1]
-    parts = [("NameSign", f"{MESH_DIR}/SM_OS_NameSign", (sign_x, SIGN_Y, SIGN_CENTRE_Z), unreal.Rotator(roll=0.0, pitch=0.0, yaw=90.0),
+def frame_posts(piece):
+    """(x, y, bottom, top) of each frame post. Over: corner posts up to the top rails. Under, with a pit: corner posts
+    down the pit. Under, frame only (no pit): none, just the rails on the ground."""
+    level = piece_level(piece)
+    if level == "Under" and piece in VERTICAL_PLAIN:
+        return []
+    z0, z1 = VERTICAL_FRAME_Z[level]
+    return [(x, y, z0, z1) for x in (-VERTICAL_POST_X, VERTICAL_POST_X) for y in (-VERTICAL_POST_Y, VERTICAL_POST_Y)]
+
+
+def frame_rail_z(piece):
+    """The pivot Z of the two rails along the track (the beam's centre line): under the posts' tops over the track, at
+    the pit's rim under it, on the ground for frame-only under bases."""
+    half = 50.0 * VERTICAL_BEAM_SCALE
+    level = piece_level(piece)
+    if level == "Over":
+        return VERTICAL_FRAME_Z["Over"][1] - half
+    return half if piece in VERTICAL_PLAIN else -half
+
+
+def sign_layout(piece):
+    """(sign Y, the floor its legs stand on, the legs' X) for a station: on the deck, or at the over/under frame's +Y
+    edge."""
+    if piece in VERTICAL_PLAIN:
+        return VERTICAL_POST_Y, VERTICAL_SIGN_FLOOR[VERTICAL_PLAIN[piece]], VERTICAL_SIGN_LEGS_X
+    return SIGN_Y, DECK_TOP, SIGN_LEGS_X
+
+
+def add_station_sign(blueprint, side, piece):
+    """The name sign and the power outlet on a station's deck (side: 1, or -1 for the deck on -Y) or frame."""
+    sign_y, floor, legs_x = sign_layout(piece)
+    lift = floor - DECK_TOP
+    sign_x = sum(legs_x) / len(legs_x)
+    outlet_x = legs_x[-1]
+    parts = [("NameSign", f"{MESH_DIR}/SM_OS_NameSign", (sign_x, sign_y, SIGN_CENTRE_Z + lift), unreal.Rotator(roll=0.0, pitch=0.0, yaw=90.0),
               (SIGN_SCALE, SIGN_SCALE, SIGN_SCALE)),
-             ("PowerOutlet", OUTLET_MESH, (outlet_x, SIGN_Y, OUTLET_Z), unreal.Rotator(roll=0.0, pitch=90.0, yaw=0.0), (1.0, 1.0, 1.0))]
-    for index, x in enumerate(SIGN_LEGS_X):
-        parts.append((f"NameSignLeg{index}", SIGN_LEG_MESH, (x, SIGN_Y, DECK_TOP), unreal.Rotator(roll=0.0, pitch=0.0, yaw=0.0),
+             ("PowerOutlet", OUTLET_MESH, (outlet_x, sign_y, OUTLET_Z + lift), unreal.Rotator(roll=0.0, pitch=90.0, yaw=0.0), (1.0, 1.0, 1.0))]
+    for index, x in enumerate(legs_x):
+        parts.append((f"NameSignLeg{index}", SIGN_LEG_MESH, (x, sign_y, floor), unreal.Rotator(roll=0.0, pitch=0.0, yaw=0.0),
                       (1.0, 1.0, SIGN_LEG_HEIGHT / 200.0)))
     for name, mesh_path, (x, y, z), rotation, scale in parts:
         mesh = unreal.load_asset(mesh_path)
@@ -633,7 +835,7 @@ def add_station_sign(blueprint, side):
         part.set_collision_profile_name("BlockAll")
     power = inherited_component(blueprint, "PowerConnection")
     power.modify()
-    power.set_editor_property("relative_location", unreal.Vector(side * outlet_x, side * SIGN_Y, OUTLET_Z + OUTLET_WIRE))
+    power.set_editor_property("relative_location", unreal.Vector(side * outlet_x, side * sign_y, OUTLET_Z + lift + OUTLET_WIRE))
     power.set_editor_property("m_max_num_connection_links", OUTLET_LINKS)
 
 
@@ -696,11 +898,12 @@ def configure_cargo_ports(blueprint, piece, cargo):
     for index, name in enumerate(CARGO_PORTS[kind]):
         template = inherited_component(blueprint, name)
         template.modify()
-        placement = port_placement(direction, index)
+        placement = port_placement(direction, index, kind)
         if placement:
             location, rotation = placement
             template.set_editor_property("relative_location", unreal.Vector(*location))
-            template.set_editor_property("relative_rotation", unreal.Rotator(**rotation))
+            if rotation:
+                template.set_editor_property("relative_rotation", unreal.Rotator(**rotation))
         else:
             location = template.get_editor_property("relative_location")
             template.set_editor_property("relative_location", unreal.Vector(location.x, SIDE_PORT_Y, location.z))
@@ -755,6 +958,51 @@ def make_piece(piece, subcategory):
         deck.set_editor_property("static_mesh", deck_mesh)
         deck.set_collision_profile_name("BlockAll")
         info(f"Build_OS_{piece}: deck SM_OS_{DECK_SLICE[piece]} on {'+' if side > 0 else '-'}Y")
+    if piece in VERTICAL:
+        level = piece_level(piece)
+        # The vanilla platform mesh (and crane parts) hidden as on the one-sided bases; no deck: an 8 m frame instead.
+        for hidden in (CARGO_HIDE if piece in CARGO else ["FGColoredInstanceMeshProxy"]):
+            template = inherited_component(blueprint, hidden)
+            template.modify()
+            template.set_editor_property("hidden_in_game", True)
+            template.set_editor_property("visible", False)
+            if isinstance(template, unreal.PrimitiveComponent):
+                template.set_collision_enabled(unreal.CollisionEnabled.NO_COLLISION)
+        for template in legs_components(blueprint):
+            template.modify()
+            template.set_editor_property("m_leg_socket_names", [])
+        if piece in CARGO:
+            skeleton = inherited_component(blueprint, "MainMesh_skl")
+            skeleton.modify()
+            skeleton.set_editor_property("relative_location", unreal.Vector(*skeleton_location(piece)))
+            box = inherited_component(blueprint, CARGO_BOX[cargo[0]])
+            box.modify()
+            box.set_collision_profile_name("BlockAll")
+            box.set_collision_enabled(unreal.CollisionEnabled.QUERY_AND_PHYSICS)
+        beam_mesh = unreal.load_asset(BEAM)
+        if beam_mesh is None:
+            fail(f"{BEAM} missing")
+        half = 50.0 * VERTICAL_BEAM_SCALE
+        posts = frame_posts(piece)
+        for index, (x, y, z0, z1) in enumerate(posts):
+            post = add_component(blueprint, f"FramePost{index}", unreal.StaticMeshComponent)
+            post.modify()
+            post.set_editor_property("static_mesh", beam_mesh)
+            post.set_editor_property("relative_location", unreal.Vector(x, y, z0))
+            post.set_editor_property("relative_scale3d", unreal.Vector(VERTICAL_BEAM_SCALE, VERTICAL_BEAM_SCALE, (z1 - z0) / 100.0))
+            post.set_collision_profile_name("BlockAll")
+        rail_z = frame_rail_z(piece)
+        for side, y in enumerate((-VERTICAL_POST_Y, VERTICAL_POST_Y)):
+            rail = add_component(blueprint, f"FrameRail{side}", unreal.StaticMeshComponent)
+            rail.modify()
+            rail.set_editor_property("static_mesh", beam_mesh)
+            # Pitched down, the beam's length runs along +X from its pivot.
+            rail.set_editor_property("relative_location", unreal.Vector(-VERTICAL_POST_X - half, y, rail_z))
+            rail.set_editor_property("relative_rotation", unreal.Rotator(roll=0.0, pitch=-90.0, yaw=0.0))
+            rail.set_editor_property("relative_scale3d", unreal.Vector(VERTICAL_BEAM_SCALE, VERTICAL_BEAM_SCALE, (2 * (VERTICAL_POST_X + half)) / 100.0))
+            rail.set_collision_profile_name("BlockAll")
+        what = f"box (skeleton at {skeleton_location(piece)})" if piece in CARGO else "frame only"
+        info(f"Build_OS_{piece}: {level.lower()}-track {what}, 8 m frame, {len(posts)} posts")
     if cargo and cargo[2] == "Up":
         beam_mesh = unreal.load_asset(BEAM)
         if beam_mesh is None:
@@ -768,11 +1016,36 @@ def make_piece(piece, subcategory):
             housing.set_editor_property("relative_scale3d", unreal.Vector(2.24, 2.24, height / 100.0))
             housing.set_collision_profile_name("BlockAll")
         info(f"Build_OS_{piece}: housings under the outer up ports")
+    if cargo and cargo[2] in VERTICAL_DIRECTIONS and vertical_level(cargo[2]) == "Under":
+        # The pit floor's collision (dev99: a look straight up at the Under bases' ports hit nothing, so the build gun had
+        # nothing to snap from; the floor is a runtime look only). Its slab, under the lift deck's lowest point.
+        floor = add_component(blueprint, "PitFloor", unreal.BoxComponent)
+        floor.modify()
+        floor.set_editor_property("relative_location", unreal.Vector(0.0, 0.0, PIT_FLOOR_Z - PIT_FLOOR_THICK * 0.5))
+        floor.set_editor_property("box_extent", unreal.Vector(800.0, 400.0, PIT_FLOOR_THICK * 0.5))
+        floor.set_editor_property("hidden_in_game", True)
+        floor.set_collision_profile_name("BlockAll")
+    if cargo:
+        # dev91's hole frames (PortHole*) and any housing a layout no longer has.
+        frames = port_frames(*cargo)
+        remove_stale_components(blueprint, {f[0] for f in frames}, ("PortHole", "PortMouth"))
+        for frame_name, mesh_path, location, rotation in frames:
+            mesh = unreal.load_asset(mesh_path)
+            if mesh is None:
+                fail(f"{mesh_path} missing")
+            frame = add_component(blueprint, frame_name, unreal.StaticMeshComponent)
+            frame.modify()
+            frame.set_editor_property("static_mesh", mesh)
+            frame.set_editor_property("relative_location", unreal.Vector(*location))
+            frame.set_editor_property("relative_rotation", unreal.Rotator(**rotation))
+            frame.set_collision_profile_name("NoCollision")   # looks only: the belts and pipes go through it
+        if frames:
+            info(f"Build_OS_{piece}: {len(frames)} port housing(s) ({cargo[2]})")
     if piece in CARGO:
         power = inherited_component(blueprint, "FGPowerConnection")
         power.modify()
-        power.set_editor_property("relative_location", unreal.Vector(*POWER_ON_DECK))
-    if piece in ("Station", "StationRight"):
+        power.set_editor_property("relative_location", unreal.Vector(*(VERTICAL_POWER[piece_level(piece)] if piece in VERTICAL else POWER_ON_DECK)))
+    if piece in ("Station", "StationRight", "StationOver", "StationUnder"):
         for sign in ("Name", "Name_back"):
             template = inherited_component(blueprint, sign)
             template.modify()
@@ -785,8 +1058,8 @@ def make_piece(piece, subcategory):
             if isinstance(template, unreal.PrimitiveComponent):
                 template.set_collision_enabled(unreal.CollisionEnabled.NO_COLLISION)
         info(f"Build_OS_{piece}: station leftovers hidden")
-        add_station_sign(blueprint, side)
-        info(f"Build_OS_{piece}: name sign and power outlet on the deck")
+        add_station_sign(blueprint, side, piece)
+        info(f"Build_OS_{piece}: name sign and power outlet on the {'frame' if piece in VERTICAL else 'deck'}")
     # One gantry slot, on the deck side (Modular Stations never mounts on the track side: convert t5 offsets). None on bases
     # with ports above: their lifts and pipes would run into the gantry, and its crane would swing over them.
     if has_gantry_slot(piece):
@@ -877,7 +1150,8 @@ def make_station_piece(name, subcategory, order, icon_desc):
     visual.set_editor_property("static_mesh", None)
     part_names = kit_component_names(name)
     light_names = light_component_names(name)
-    keep = set(part_names) | {p[0] for p in points} | {n for pair in light_names for n in pair} | {l[0] for l in ladders_for(name)}
+    keep = (set(part_names) | {p[0] for p in points} | {n for pair in light_names for n in pair} | {l[0] for l in ladders_for(name)}
+            | {s[0] for s in ladder_stops_for(name)})
     remove_stale_components(blueprint, keep, ("Kit", "OS_", "Light"))
     for part_name, (mesh_path, location, yaw, scale, kit, extra_tags) in zip(part_names, kit_for(name)):
         part = add_component(blueprint, part_name, unreal.StaticMeshComponent)
@@ -909,6 +1183,21 @@ def make_station_piece(name, subcategory, order, icon_desc):
         ladder.set_editor_property("visible", kit == "S")
         if kit != "S":
             ladder.set_collision_enabled(unreal.CollisionEnabled.NO_COLLISION)
+    for stop_name, location, yaw, extent, kit in ladder_stops_for(name):
+        stop = add_component(blueprint, stop_name, unreal.BoxComponent)
+        stop.modify()
+        stop.set_editor_property("relative_location", unreal.Vector(*location))
+        stop.set_editor_property("relative_rotation", unreal.Rotator(roll=0.0, pitch=0.0, yaw=yaw))
+        stop.set_editor_property("box_extent", unreal.Vector(*extent))
+        stop.set_editor_property("hidden_in_game", True)
+        stop.set_editor_property("component_tags", [unreal.Name(KIT_TAG[kit])])
+        # Players only: not the build gun's aim, clearance, vehicles or the camera.
+        stop.set_collision_profile_name("Custom")
+        stop.set_collision_object_type(unreal.CollisionChannel.ECC_WORLD_STATIC)
+        stop.set_collision_response_to_all_channels(unreal.CollisionResponseType.ECR_IGNORE)
+        stop.set_collision_response_to_channel(unreal.CollisionChannel.ECC_PAWN, unreal.CollisionResponseType.ECR_BLOCK)
+        # Same start as its ladder; AOSStationPiece::ApplyKitSet switches it with the set (QueryAndPhysics when on).
+        stop.set_collision_enabled(unreal.CollisionEnabled.QUERY_AND_PHYSICS if kit == "S" else unreal.CollisionEnabled.NO_COLLISION)
     fixture_mesh = unreal.load_asset(LIGHT_FIXTURE) if light_names else None
     if light_names and fixture_mesh is None:
         fail(f"{LIGHT_FIXTURE} missing")
@@ -971,6 +1260,14 @@ def main():
     subcategory = make_subcategory()
     for mesh_name in sorted(PLACEHOLDER_MESHES):
         make_placeholder_mesh(mesh_name)
+    # A mesh no longer in PLACEHOLDER_MESHES would otherwise stay in Content and ship, unused (as SM_OS_Part once did).
+    for asset in unreal.EditorAssetLibrary.list_assets(MESH_DIR, recursive=False):
+        package = asset.split(".")[0]
+        short = package.rsplit("/", 1)[-1]
+        if short.startswith("SM_OS_") and short[len("SM_OS_"):] not in PLACEHOLDER_MESHES:
+            if not unreal.EditorAssetLibrary.delete_asset(package):
+                fail(f"could not remove the stale mesh {package}")
+            info(f"Removed stale mesh {package}")
     recipes = {}
     icon_descs = {}
     for piece in PIECES:

@@ -34,6 +34,10 @@ namespace OpenStations::RuntimeSlice
 		CarBody,         // the vanilla freight car without its side stakes (the car mesh's frame)
 		CarStakesRight,  // the four stakes on its +Y side; the origin is at their foot
 		CarStakesLeft,   // and on its -Y side
+		OverBox,         // the freight box without its floor or recessed roof panel: the over-track bases' (both kinds), hoisted through
+		CarFrame,        // the vanilla freight car without its stakes or couplers (the car mesh's frame): the under-track lift's
+		CarCouplerFront, // its coupler at +X, the origin on the pivot it turns and retracts about (car frame X 750, Z 237)
+		CarCouplerBack,  // and at -X (X -750)
 		Count
 	};
 

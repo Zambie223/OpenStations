@@ -12,6 +12,13 @@ param(
   # (unique: the saves named after it are deleted) and the window size.
   [string[]]$GameFlags = @('-OpenStationsDevShowcase'),
   [string]$DonePattern = 'OPENSTATIONS SHOWCASE DONE',
+  # Only these showcase groups (-OpenStationsShowcaseOnly, e.g. 'pair' or 'vertical+shots'); empty: the full showcase.
+  [string]$ShowcaseOnly = '',
+  # Reload round trip: -KeepSave <name> copies the game's save <name>.sav to OutDir before the test saves are deleted;
+  # -LoadSave <path> loads that .sav (copied into the save folder, its name must start with the session) instead of a
+  # fresh session. Both names start with the session, so the usual cleanup removes them from the real save folder.
+  [string]$KeepSave = '',
+  [string]$LoadSave = '',
   [string]$Session = 'OpenStationsShowcase',   # autosaves go to <session>_autosave_N and never touch a real session
   [int]$ResX = 1280,
   [int]$ResY = 720,
@@ -22,6 +29,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if ($Session -notmatch '^OpenStations\w+$') { "session name '$Session' must start with OpenStations (its saves get deleted)"; exit 1 }
+if ($ShowcaseOnly -and $ShowcaseOnly -notmatch '^[a-z+]+$') { "bad -ShowcaseOnly '$ShowcaseOnly' (letters joined with +)"; exit 1 }
+if ($KeepSave -and -not $KeepSave.StartsWith($Session)) { "-KeepSave '$KeepSave' must start with the session '$Session'"; exit 1 }
+if ($LoadSave -and (-not (Test-Path $LoadSave) -or -not [IO.Path]::GetFileNameWithoutExtension($LoadSave).StartsWith($Session))) { "-LoadSave '$LoadSave' missing or not named after the session '$Session'"; exit 1 }
 if (Get-Process -Name 'FactoryGameSteam*', 'FactoryServer*', 'UnrealEditor*' -ErrorAction SilentlyContinue) { 'a game, server or editor is running; not starting'; exit 1 }
 if (-not (Test-Path $Zip)) { "zip missing: $Zip"; exit 1 }
 if (-not (Test-Path $TestHelperZip)) { "TestHelper zip missing: $TestHelperZip"; exit 1 }
@@ -87,8 +97,16 @@ try {
   if (Test-Path $GameLog) { Remove-Item -LiteralPath $GameLog -Force }
   "[$(Get-Date -Format HH:mm:ss)] prep done, launching"
   $start = Get-Date
-  $gameArgs = @("-ExecCmds=`"open Persistent_Level?sessionName=${Session}?skipOnboarding?listen`"", '-windowed', "-ResX=$ResX", "-ResY=$ResY",
+  $openUrl = "open Persistent_Level?sessionName=${Session}?skipOnboarding?listen"
+  if ($LoadSave) {
+    $loadName = [IO.Path]::GetFileNameWithoutExtension($LoadSave)
+    Copy-Item -LiteralPath $LoadSave -Destination "$SaveDir\$loadName.sav" -Force
+    "save to load: $loadName.sav ($((Get-Item $LoadSave).Length) B)"
+    $openUrl = "open Persistent_Level?loadgame=${loadName}?listen"
+  }
+  $gameArgs = @("-ExecCmds=`"$openUrl`"", '-windowed', "-ResX=$ResX", "-ResY=$ResY",
     "-userdir=$UserDir", '-nosplash', '-TestHelperNoActivate', "-OpenStationsShotDir=$ShotDir") + $GameFlags
+  if ($ShowcaseOnly) { $gameArgs += "-OpenStationsShowcaseOnly=$ShowcaseOnly" }
   $p = Start-Process -FilePath "$GameRoot\FactoryGameSteam.exe" -ArgumentList $gameArgs -PassThru
   "launched pid $($p.Id) at $($start.ToString('HH:mm:ss'))"
   $deadline = $start.AddSeconds($WaitSeconds)
@@ -112,6 +130,11 @@ try {
   # A crash logged in the same poll as "SHOWCASE DONE", or after it, must not pass (the loop checks DONE first).
   if ($result -eq 'DONE' -and (Select-String -Path $GameLog -Pattern 'Fatal error|Assertion failed|Unhandled Exception' -Quiet)) { $result = 'CRASH' }
   "result: $result after $([int]((Get-Date) - $start).TotalSeconds) s"
+  if ($KeepSave) {
+    $kept = Join-Path $SaveDir "$KeepSave.sav"
+    if (Test-Path $kept) { Copy-Item -LiteralPath $kept -Destination "$OutDir\$KeepSave.sav" -Force; "kept save: $OutDir\$KeepSave.sav ($((Get-Item $kept).Length) B)" }
+    else { "KEEPSAVE MISSING: $KeepSave.sav was not written" }
+  }
   # Delete the test session's saves while the game still runs.
   Get-ChildItem $SaveDir -Filter "${Session}*.sav" -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force; "removed test save (game running): $($_.Name)" }
   Start-Sleep -Seconds 2

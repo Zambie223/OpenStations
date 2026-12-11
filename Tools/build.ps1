@@ -52,10 +52,25 @@ function Read-SharedPchs([string]$Pattern) {
 
 # Runs one editor Python script headlessly. Its output only reaches Saved\Logs\FactoryGame.log (not stdout), and the
 # commandlet can exit 0 even when the script raised, so success is decided by a marker line the script logs.
+# The editor auto-launches a Zen DDC server and leaves it shutting down when it exits. An editor started in that window
+# finds it read-only and asserts (dev74: "Assertion failed: !m_IsReadOnly", ZenServerState.cpp, exit 3, when
+# verify_assets started 1 s after create_assets). Wait for the zenserver our editor started to exit; one still up after
+# 60 s (shared with something else) is noted and left alone.
+function Wait-ZenServerExit([datetime]$Since) {
+    $deadline = (Get-Date).AddSeconds(60)
+    while ((Get-Date) -lt $deadline) {
+        $mine = @(Get-Process zenserver -ErrorAction SilentlyContinue | Where-Object { $_.StartTime -ge $Since })
+        if ($mine.Count -eq 0) { return }
+        Start-Sleep -Milliseconds 500
+    }
+    Write-Log "=== note: zenserver still running 60 s after the editor exited; going on"
+}
+
 function Invoke-EditorScript([string]$Script, [string]$SuccessMarker) {
     $editorLog = "$Root\Saved\Logs\FactoryGame.log"
     $started = Get-Date
     $code = Invoke-Logged $EditorCmd @($Project, '-run=pythonscript', "-script=$Script", '-unattended', '-nullrhi', '-nosplash', '-nop4') -NoFail
+    Wait-ZenServerExit $started
     # The editor log is kept even when the editor crashed (dev41 and dev44's create_assets crashes left none), but only
     # this run's: an older one would mislead.
     $copy = [IO.Path]::ChangeExtension($Log, ".$([IO.Path]::GetFileNameWithoutExtension($Script)).editor.log")

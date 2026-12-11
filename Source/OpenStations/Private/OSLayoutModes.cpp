@@ -11,6 +11,9 @@
 #include "Patching/NativeHookManager.h"
 #include "HAL/PlatformTime.h"
 #include "Hologram/FGHologram.h"
+#include "Components/StaticMeshComponent.h"
+#include "Engine/StaticMesh.h"
+#include "Materials/MaterialInterface.h"
 #include "TimerManager.h"
 
 #define LOCTEXT_NAMESPACE "OpenStations"
@@ -41,6 +44,87 @@ namespace
 
 	/** When each build gun last sampled a cargo base (FPlatformTime seconds), so a menu-pick reset doesn't undo it. */
 	TMap<TWeakObjectPtr<AFGBuildGun>, double> GLastSample;
+
+	/**
+	 * The port markers on a cargo hologram (vanilla's SetupFactoryConnectionMesh / SetupPipeConnectionMesh): per port a
+	 * frame and an "Arrows" mesh attached to the port's connection, in Hologram_Simple_Transparent_Input or _Output by the
+	 * connection's direction. The hologram is the mixed class's, so its markers always say 2 in + 2 out; the layout modes
+	 * restyle them (dev112 hologram look: loading-only and unloading-only looked like mixed). Each kind's look (material,
+	 * place on its connection) is learnt from the hologram's own markers before the first restyle.
+	 */
+	struct FMarkerLook
+	{
+		TWeakObjectPtr<UMaterialInterface> Material;
+		FTransform Relative;
+		bool bSet = false;
+	};
+	struct FMarkerLooks
+	{
+		FMarkerLook Look[2][2];   // [0 input, 1 output][0 frame, 1 arrows]
+	};
+	TMap<TWeakObjectPtr<AActor>, FMarkerLooks> GMarkerLooks;
+
+	/** 0 input, 1 output, -1 not a port marker (by its material). */
+	int32 MarkerKind(const UStaticMeshComponent* Mesh)
+	{
+		const UMaterialInterface* Material = Mesh ? Mesh->GetMaterial(0) : nullptr;
+		const FString Name = Material ? Material->GetName() : FString();
+		return !Name.StartsWith(TEXT("Hologram_")) ? -1 : Name.EndsWith(TEXT("_Input")) ? 0 : Name.EndsWith(TEXT("_Output")) ? 1 : -1;
+	}
+
+	/** 0 input, 1 output, -1 unknown: the direction a connection was named for (Input0, PipeFactoryOutput1, ...). */
+	int32 PortKind(const USceneComponent* Port)
+	{
+		const FString Name = Port ? Port->GetName() : FString();
+		return Name.Contains(TEXT("Output")) ? 1 : Name.Contains(TEXT("Input")) ? 0 : -1;
+	}
+
+	int32 MarkerPart(const UStaticMeshComponent* Mesh)
+	{
+		return Mesh->GetStaticMesh() && Mesh->GetStaticMesh()->GetName() == TEXT("Arrows") ? 1 : 0;
+	}
+
+	/** Layout 0 mixed (each port as named), 1 loading-only (all inputs), 2 unloading-only (all outputs). */
+	void RestylePortMarkers(AActor* Hologram, const int32 Layout)
+	{
+		for (auto It = GMarkerLooks.CreateIterator(); It; ++It)
+		{
+			if (!It.Key().IsValid())
+			{
+				It.RemoveCurrent();
+			}
+		}
+		FMarkerLooks& Looks = GMarkerLooks.FindOrAdd(Hologram);
+		TInlineComponentArray<UStaticMeshComponent*> Meshes(Hologram);
+		for (UStaticMeshComponent* Mesh : Meshes)
+		{
+			const int32 Kind = MarkerKind(Mesh);
+			if (Kind >= 0 && PortKind(Mesh->GetAttachParent()) == Kind)
+			{
+				FMarkerLook& Look = Looks.Look[Kind][MarkerPart(Mesh)];
+				if (!Look.bSet)
+				{
+					Look.Material = Mesh->GetMaterial(0);
+					Look.Relative = Mesh->GetRelativeTransform();
+					Look.bSet = true;
+				}
+			}
+		}
+		for (UStaticMeshComponent* Mesh : Meshes)
+		{
+			const int32 Port = MarkerKind(Mesh) >= 0 ? PortKind(Mesh->GetAttachParent()) : -1;
+			if (Port < 0)
+			{
+				continue;
+			}
+			const FMarkerLook& Look = Looks.Look[Layout == 1 ? 0 : Layout == 2 ? 1 : Port][MarkerPart(Mesh)];
+			if (Look.bSet && Look.Material.IsValid())
+			{
+				Mesh->SetMaterial(0, Look.Material.Get());
+				Mesh->SetRelativeTransform(Look.Relative);
+			}
+		}
+	}
 
 	/**
 	 * Selects a layout's build mode on the gun's current hologram if that is one of our cargo bases: ours for loading-only
@@ -199,6 +283,18 @@ void OpenStations::LayoutModes::Install()
 			LogSwap(Self, Original, Sibling, Built);
 		});
 
+	// The hologram's port markers follow the layout mode (RestylePortMarkers). Our train platform holograms use this
+	// implementation (neither AFGTrainPlatformHologram nor Holo_TrainPlatformCargo overrides it). Only the mixed class's
+	// holograms: a blueprint's loading/unloading class already shows its own markers.
+	SUBSCRIBE_METHOD_VIRTUAL_AFTER(AFGBuildableHologram::OnBuildModeChanged, GetMutableDefault<AFGBuildableHologram>(),
+		[](AFGBuildableHologram* Self, TSubclassOf<UFGHologramBuildModeDescriptor> Mode)
+		{
+			if (Self && LayoutOf(Self->GetBuildClass()) == 0)
+			{
+				RestylePortMarkers(Self, Mode == UOSBuildMode_LoadingOnly::StaticClass() ? 1 : Mode == UOSBuildMode_UnloadingOnly::StaticClass() ? 2 : 0);
+			}
+		});
+
 	// Picking a cargo base from the build menu (or anything else that goes through GotoBuildState) starts in the mixed
 	// layout, whatever mode the gun was left in (dev29: an unloading-only build left the gun in
 	// that mode, and the next menu pick, even after a station in between, built unloading-only). The menu's Blueprint
@@ -229,6 +325,6 @@ void OpenStations::LayoutModes::Install()
 			GLastSample.Add(Gun, FPlatformTime::Seconds());
 			ScheduleLayoutMode(Gun, Layout, 0.2f, TEXT("sample"));
 		});
-	UE_LOG(LogOpenStations, Log, TEXT("Installed the cargo layout build mode hooks (modes, construct swap, menu-pick reset, sampling)"));
+	UE_LOG(LogOpenStations, Log, TEXT("Installed the cargo layout build mode hooks (modes, port markers, construct swap, menu-pick reset, sampling)"));
 #endif
 }

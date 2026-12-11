@@ -294,7 +294,18 @@ namespace
 				FVector3f(0.f, 739.f, ShiftZ), 1.f));                    // base Y 1009..1115
 			AddBackRail(Recipe, ShiftZ);
 		}
-		Recipe.OwnBoxes.Add(MakeBox(-800.f, 800.f, -180.f, bCargo ? 592.f : 284.f, 740.f + ShiftZ, 800.f + ShiftZ));   // the catwalk floor
+		// The catwalk floor, with the hatch the ladder comes up through (create_assets.py WALKWAY_LADDERS: the ladder box at
+		// X -410, Y 211, its wall toward +Y; a climber's capsule is 40 cm). One solid box roofed the ladder over: the
+		// climber's head hit it at U +280 beside the visible opening (dev89, with the backstop holding them on the line).
+		const float FloorY1 = bCargo ? 592.f : 284.f, FloorZ0 = 740.f + ShiftZ, FloorZ1 = 800.f + ShiftZ;
+		const float HatchX0 = -467.f, HatchX1 = -354.f, HatchY0 = 129.f, HatchY1 = 284.f;   // the vanilla catwalk's own opening (dev90 log)
+		Recipe.OwnBoxes.Add(MakeBox(-800.f, HatchX0, -180.f, FloorY1, FloorZ0, FloorZ1));
+		Recipe.OwnBoxes.Add(MakeBox(HatchX1, 800.f, -180.f, FloorY1, FloorZ0, FloorZ1));
+		Recipe.OwnBoxes.Add(MakeBox(HatchX0, HatchX1, -180.f, HatchY0, FloorZ0, FloorZ1));
+		if (FloorY1 > HatchY1)
+		{
+			Recipe.OwnBoxes.Add(MakeBox(HatchX0, HatchX1, HatchY1, FloorY1, FloorZ0, FloorZ1));
+		}
 		return Recipe;
 	}
 
@@ -479,6 +490,22 @@ namespace
 		Out.Emplace(ELoaderMesh::CarBody, LoaderPartRecipe(TEXT("Loader_CarBody"), SrcCar, {}, BothSides, {}, FVector3f::ZeroVector));
 		Out.Emplace(ELoaderMesh::CarStakesRight, LoaderPartRecipe(TEXT("Loader_CarStakesRight"), SrcCar, CarStakeBoxes(1.f), {}, {}, FVector3f(0.f, 0.f, -282.f)));
 		Out.Emplace(ELoaderMesh::CarStakesLeft, LoaderPartRecipe(TEXT("Loader_CarStakesLeft"), SrcCar, CarStakeBoxes(-1.f), {}, {}, FVector3f(0.f, 0.f, -282.f)));
+		// The over-track bases' box: the container is hoisted up through its bottom, so its ribbed floor goes (110 triangles,
+		// box frame X -729..737, Y -261..289, Z -556..-552, measured; the end walls' brackets beside it stay), and so does the
+		// recessed roof panel (as in LoaderBoxRecipe): a lifted tank's dome reaches above it. The loader adds a flush lid.
+		// The freight box on fluid bases too: the fluid box's front curves in to 3.9 m wide at the bottom, narrower than a tank.
+		Out.Emplace(ELoaderMesh::OverBox, LoaderPartRecipe(TEXT("Loader_OverBox"), SrcFreightBox, {},
+			{ MakeBox(-735.f, 740.f, -263.f, 291.f, -557.f, -551.f), MakeBox(-760.f, 760.f, -290.f, 295.f, -33.f, -27.f) }, {}, FVector3f::ZeroVector));
+		// The under-track lift's car: the car without its stakes or couplers, and each coupler on its own, its origin on the
+		// pivot it swings and retracts about. Couplers measured on the car (car frame): X +-740.8..814.3, |Y| <= 36.9,
+		// Z 214..261 (the stake tops at 472 put the car frame 29.3 below the exports this came from); the car body ends at 754.
+		const FSliceBox CouplerFront = MakeBox(738.f, 822.f, -42.f, 42.f, 205.f, 270.f);
+		const FSliceBox CouplerBack = MakeBox(-822.f, -738.f, -42.f, 42.f, 205.f, 270.f);
+		TArray<FSliceBox> FrameDrops = BothSides;
+		FrameDrops.Append({ CouplerFront, CouplerBack });
+		Out.Emplace(ELoaderMesh::CarFrame, LoaderPartRecipe(TEXT("Loader_CarFrame"), SrcCar, {}, FrameDrops, {}, FVector3f::ZeroVector));
+		Out.Emplace(ELoaderMesh::CarCouplerFront, LoaderPartRecipe(TEXT("Loader_CarCouplerFront"), SrcCar, { CouplerFront }, {}, {}, FVector3f(-750.f, 0.f, -237.f)));
+		Out.Emplace(ELoaderMesh::CarCouplerBack, LoaderPartRecipe(TEXT("Loader_CarCouplerBack"), SrcCar, { CouplerBack }, {}, {}, FVector3f(750.f, 0.f, -237.f)));
 		return Out;
 	}
 
@@ -503,6 +530,7 @@ namespace
 	{
 		bool bSeen = false;
 		bool bHadRenderData = false;
+		float BoundsRadius = 0.f;   // the source's bounding sphere: LOD screen sizes are measured against it
 		TArray<FCapturedLOD> LODs;
 		double CopyMs = 0.0;
 		uint32 ThreadId = 0;
@@ -543,6 +571,7 @@ namespace
 		Capture.bHadRenderData = RenderData != nullptr;
 		if (RenderData)
 		{
+			Capture.BoundsRadius = RenderData->Bounds.SphereRadius;
 			for (int32 LODIndex = 0; LODIndex < RenderData->LODResources.Num(); ++LODIndex)
 			{
 				const FStaticMeshLODResources& LOD = RenderData->LODResources[LODIndex];
@@ -1045,14 +1074,18 @@ namespace
 			OutReport = TEXT("BuildFromMeshDescriptions failed");
 			return false;
 		}
+		// A screen size is the bounding sphere's share of the screen, so a cut keeping the source's numbers swaps LODs
+		// as much nearer as it is smaller: a 0.7 m coupler cut from the 15 m car showed its 38-triangle LOD2 in a
+		// close-up (dev85). Scaled by the radii, every cut swaps where the whole source mesh would.
+		const FBoxSphereBounds Bounds = Deck->GetBounds();
+		const float LODScale = Capture.BoundsRadius > 0.f ? FMath::Clamp(float(Bounds.SphereRadius) / Capture.BoundsRadius, 0.01f, 1.f) : 1.f;
 		for (int32 LODIndex = 0; LODIndex < Descriptions.Num(); ++LODIndex)
 		{
-			Deck->GetRenderData()->ScreenSize[LODIndex].Default = Capture.LODs[LODIndex].ScreenSize;
+			Deck->GetRenderData()->ScreenSize[LODIndex].Default = Capture.LODs[LODIndex].ScreenSize * LODScale;
 		}
-		const FBoxSphereBounds Bounds = Deck->GetBounds();
-		OutReport = FString::Printf(TEXT("%d LODs [%s], %d imposter sections skipped, bounds %s..%s; slice %.2f ms, build %.2f ms"),
+		OutReport = FString::Printf(TEXT("%d LODs [%s], %d imposter sections skipped, bounds %s..%s, LOD screen sizes x%.3f; slice %.2f ms, build %.2f ms"),
 			Descriptions.Num(), *FString::Join(LODNotes, TEXT("; ")), SkippedImposter,
-			*(Bounds.Origin - Bounds.BoxExtent).ToCompactString(), *(Bounds.Origin + Bounds.BoxExtent).ToCompactString(),
+			*(Bounds.Origin - Bounds.BoxExtent).ToCompactString(), *(Bounds.Origin + Bounds.BoxExtent).ToCompactString(), LODScale,
 			SliceMs, (FPlatformTime::Seconds() - BuildStart) * 1000.0);
 		return true;
 	}
@@ -1110,6 +1143,30 @@ namespace
 				}
 			}
 			const double CollisionMs = (FPlatformTime::Seconds() - CollisionStart) * 1000.0;
+#if OPENSTATIONS_DEV_COMMANDS
+			// The vanilla station's own collision around its -Y ladder's top (box at vanilla (410, -1215, 460), Z 108..812;
+			// the catwalk floor at Z 740..800), to check the walkway's hatch against the original's opening.
+			if (FCString::Strcmp(Recipe.Name, TEXT("Walkway_S")) == 0)
+			{
+				if (const UBodySetup* StationBody = Vanilla->GetBodySetup())
+				{
+					const FBox Around(FVector(250.0, -1380.0, 600.0), FVector(570.0, -1050.0, 900.0));
+					TArray<FString> Seen;
+					for (const FKBoxElem& Elem : StationBody->AggGeom.BoxElems)
+					{
+						const FVector Half(Elem.X * 0.5, Elem.Y * 0.5, Elem.Z * 0.5);
+						const FBox Bounds = FBox(-Half, Half).TransformBy(FTransform(Elem.Rotation, Elem.Center));
+						if (Bounds.Intersect(Around))
+						{
+							Seen.Add(FString::Printf(TEXT("X %.0f..%.0f Y %.0f..%.0f Z %.0f..%.0f%s"), Bounds.Min.X, Bounds.Max.X, Bounds.Min.Y, Bounds.Max.Y,
+								Bounds.Min.Z, Bounds.Max.Z, Elem.Rotation.IsNearlyZero() ? TEXT("") : TEXT(" (turned)")));
+						}
+					}
+					UE_LOG(LogOpenStations, Log, TEXT("[Dev] Walkway_S: vanilla station collision around its ladder top (X 250..570, Y -1380..-1050, Z 600..900): %d box(es): %s"),
+						Seen.Num(), *FString::Join(Seen, TEXT("; ")));
+				}
+			}
+#endif
 
 			const FCapture& Capture = GCaptures[Source];   // disarmed by now: nothing writes it any more
 			FString Visual;

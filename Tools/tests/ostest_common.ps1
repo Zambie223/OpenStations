@@ -1,5 +1,6 @@
 # Shared by the GameCopy test launchers (dot-source it). Window handling for an off-screen, unattended game:
-# - Hide-GameWindows: moves EVERY top-level window of the game's processes off-screen without activating it. A modal
+# - Hide-GameWindows: moves EVERY top-level window of the game's processes off-screen without activating it (on screen
+#   instead while the SHOW-GAME flag file exists, see $OSTestShowFlag). A modal
 #   dialog (e.g. "plugin failed to load") is its own top-level window; moving only the main window left one on the
 #   user's screen, where it could take keyboard focus.
 # - Find-GameDialog: returns "<title>: <text>" for a standard dialog box (window class #32770) of those processes, or $null.
@@ -32,6 +33,12 @@ public static class OSTestWin {
     foreach (var h in TopWindows(pids)) { SetWindowPos(h, IntPtr.Zero, -4000, 0, 0, 0, NOSIZE_NOZORDER_NOACTIVATE); n++; }
     return n;
   }
+  // On screen at (60, 60), topmost, still never activated (SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW).
+  public static int ShowAll(uint[] pids) {
+    int n = 0;
+    foreach (var h in TopWindows(pids)) { SetWindowPos(h, new IntPtr(-1), 60, 60, 0, 0, 0x0001 | 0x0010 | 0x0040); n++; }
+    return n;
+  }
   public static string FindDialog(uint[] pids) {
     foreach (var h in TopWindows(pids)) {
       if (Cls(h) != "#32770") continue;
@@ -48,7 +55,14 @@ function Get-GamePids([string]$GameRoot) {
   @(Get-Process -Name 'FactoryGameSteam-Win64-Shipping', 'FactoryGameSteam', 'CrashReportClient' -ErrorAction SilentlyContinue |
     Where-Object { $_.Path -like "$GameRoot\*" } | ForEach-Object { [uint32]$_.Id })
 }
-function Hide-GameWindows([string]$GameRoot) { $p = Get-GamePids $GameRoot; if ($p.Count) { [void][OSTestWin]::HideAll([uint32[]]$p) } }
+# Watching a run already in progress: while this file exists, the loops that keep the game off-screen put it on screen
+# instead (on top, never activated); delete it to hide the game again. Read on every pass, so it works mid-run.
+$OSTestShowFlag = 'M:\Satismod\orchestrator\SHOW-GAME'   # shared by every session's test scripts (KNOWLEDGEBASE.md)
+function Hide-GameWindows([string]$GameRoot) {
+  $p = Get-GamePids $GameRoot
+  if (-not $p.Count) { return }
+  if (Test-Path $OSTestShowFlag) { [void][OSTestWin]::ShowAll([uint32[]]$p) } else { [void][OSTestWin]::HideAll([uint32[]]$p) }
+}
 function Find-GameDialog([string]$GameRoot) { $p = Get-GamePids $GameRoot; if ($p.Count) { [OSTestWin]::FindDialog([uint32[]]$p) } else { $null } }
 
 # Stops the game and waits until it has really exited (a 32-mod game took longer than a fixed 5 s in convert t6, so

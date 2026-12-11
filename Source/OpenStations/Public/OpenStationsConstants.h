@@ -22,6 +22,14 @@ namespace OpenStations
 		Unload,
 	};
 
+	/** Where a base's working part sits: beside the track (deck on one side), over it or under it (8 m wide bases). */
+	enum class EOSBasePlacement : uint8
+	{
+		Side,
+		Over,
+		Under,
+	};
+
 	/** One unlock rule: our schematic is granted as soon as the vanilla recipe it mirrors is available. */
 	struct FUnlockRule
 	{
@@ -67,7 +75,19 @@ namespace OpenStations
 		{ TEXT("Fluid"),           TEXT("/OpenStations/Buildable/Base/Recipe_OS_Fluid.Recipe_OS_Fluid_C") },
 		{ TEXT("FluidBelow"),      TEXT("/OpenStations/Buildable/Base/Recipe_OS_FluidBelow.Recipe_OS_FluidBelow_C") },
 		{ TEXT("FluidUp"),         TEXT("/OpenStations/Buildable/Base/Recipe_OS_FluidUp.Recipe_OS_FluidUp_C") },
+		{ TEXT("FreightOver"),     TEXT("/OpenStations/Buildable/Base/Recipe_OS_FreightOver.Recipe_OS_FreightOver_C") },
+		{ TEXT("FreightUnder"),    TEXT("/OpenStations/Buildable/Base/Recipe_OS_FreightUnder.Recipe_OS_FreightUnder_C") },
+		{ TEXT("FluidOver"),       TEXT("/OpenStations/Buildable/Base/Recipe_OS_FluidOver.Recipe_OS_FluidOver_C") },
+		{ TEXT("FluidUnder"),      TEXT("/OpenStations/Buildable/Base/Recipe_OS_FluidUnder.Recipe_OS_FluidUnder_C") },
 		{ TEXT("Empty"),           TEXT("/OpenStations/Buildable/Base/Recipe_OS_Empty.Recipe_OS_Empty_C") },
+		{ TEXT("FreightOverSide"), TEXT("/OpenStations/Buildable/Base/Recipe_OS_FreightOverSide.Recipe_OS_FreightOverSide_C") },
+		{ TEXT("FreightUnderSide"), TEXT("/OpenStations/Buildable/Base/Recipe_OS_FreightUnderSide.Recipe_OS_FreightUnderSide_C") },
+		{ TEXT("FluidOverSide"),   TEXT("/OpenStations/Buildable/Base/Recipe_OS_FluidOverSide.Recipe_OS_FluidOverSide_C") },
+		{ TEXT("FluidUnderSide"),  TEXT("/OpenStations/Buildable/Base/Recipe_OS_FluidUnderSide.Recipe_OS_FluidUnderSide_C") },
+		{ TEXT("StationOver"),     TEXT("/OpenStations/Buildable/Base/Recipe_OS_StationOver.Recipe_OS_StationOver_C") },
+		{ TEXT("StationUnder"),    TEXT("/OpenStations/Buildable/Base/Recipe_OS_StationUnder.Recipe_OS_StationUnder_C") },
+		{ TEXT("EmptyOver"),       TEXT("/OpenStations/Buildable/Base/Recipe_OS_EmptyOver.Recipe_OS_EmptyOver_C") },
+		{ TEXT("EmptyUnder"),      TEXT("/OpenStations/Buildable/Base/Recipe_OS_EmptyUnder.Recipe_OS_EmptyUnder_C") },
 	};
 
 	/**
@@ -85,6 +105,14 @@ namespace OpenStations
 		{ { TEXT("Fluid"), TEXT("FluidIn"), TEXT("FluidOut") } },
 		{ { TEXT("FluidBelow"), TEXT("FluidInBelow"), TEXT("FluidOutBelow") } },
 		{ { TEXT("FluidUp"), TEXT("FluidInUp"), TEXT("FluidOutUp") } },
+		{ { TEXT("FreightOver"), TEXT("FreightInOver"), TEXT("FreightOutOver") } },
+		{ { TEXT("FreightUnder"), TEXT("FreightInUnder"), TEXT("FreightOutUnder") } },
+		{ { TEXT("FluidOver"), TEXT("FluidInOver"), TEXT("FluidOutOver") } },
+		{ { TEXT("FluidUnder"), TEXT("FluidInUnder"), TEXT("FluidOutUnder") } },
+		{ { TEXT("FreightOverSide"), TEXT("FreightInOverSide"), TEXT("FreightOutOverSide") } },
+		{ { TEXT("FreightUnderSide"), TEXT("FreightInUnderSide"), TEXT("FreightOutUnderSide") } },
+		{ { TEXT("FluidOverSide"), TEXT("FluidInOverSide"), TEXT("FluidOutOverSide") } },
+		{ { TEXT("FluidUnderSide"), TEXT("FluidInUnderSide"), TEXT("FluidOutUnderSide") } },
 	};
 
 	/** Gantries, walkway and middle spans (AOSStationPiece Blueprints). */
@@ -113,6 +141,11 @@ namespace OpenStations
 		EOSLoadLock LoadLock = EOSLoadLock::None;
 		/** Stations: the name sign and power outlet on the deck (Tools/create_assets.py add_station_sign). */
 		bool bNameSign = false;
+		/** Over/under bases: one 8 m footprint around the track instead of the track envelope and a deck. */
+		EOSBasePlacement Placement = EOSBasePlacement::Side;
+		/** Under bases: whether there is a pit (cargo) or just the frame on the ground (station, empty). Without one they
+		 * claim nothing below the ground, so they sit on foundations like any base. */
+		bool bPit = true;
 	};
 	/** The freight/fluid gantry beam's mirror axis in vanilla X (its two halves are exact Y mirrors; 99% / 97% symmetric about
 	 * this). Our cuts are centred on it (OSRuntimeSlice.cpp); the crane's trolley follows (OSCraneDrive.cpp). */
@@ -144,7 +177,45 @@ namespace OpenStations
 		{ TEXT("/OpenStations/Buildable/Base/Build_OS_FluidOut.Build_OS_FluidOut_C"), false, 900.0, EOSLoadLock::Unload },
 		{ TEXT("/OpenStations/Buildable/Base/Build_OS_FluidOutBelow.Build_OS_FluidOutBelow_C"), false, 900.0, EOSLoadLock::Unload },
 		{ TEXT("/OpenStations/Buildable/Base/Build_OS_FluidOutUp.Build_OS_FluidOutUp_C"), false, 900.0, EOSLoadLock::Unload },
+		{ TEXT("/OpenStations/Buildable/Base/Build_OS_FreightOver.Build_OS_FreightOver_C"), false, 900.0, EOSLoadLock::None, false, EOSBasePlacement::Over },
+		{ TEXT("/OpenStations/Buildable/Base/Build_OS_FreightUnder.Build_OS_FreightUnder_C"), false, 900.0, EOSLoadLock::None, false, EOSBasePlacement::Under },
+		{ TEXT("/OpenStations/Buildable/Base/Build_OS_FreightInOver.Build_OS_FreightInOver_C"), false, 900.0, EOSLoadLock::Load, false, EOSBasePlacement::Over },
+		{ TEXT("/OpenStations/Buildable/Base/Build_OS_FreightInUnder.Build_OS_FreightInUnder_C"), false, 900.0, EOSLoadLock::Load, false, EOSBasePlacement::Under },
+		{ TEXT("/OpenStations/Buildable/Base/Build_OS_FreightOutOver.Build_OS_FreightOutOver_C"), false, 900.0, EOSLoadLock::Unload, false, EOSBasePlacement::Over },
+		{ TEXT("/OpenStations/Buildable/Base/Build_OS_FreightOutUnder.Build_OS_FreightOutUnder_C"), false, 900.0, EOSLoadLock::Unload, false, EOSBasePlacement::Under },
+		{ TEXT("/OpenStations/Buildable/Base/Build_OS_FluidOver.Build_OS_FluidOver_C"), false, 900.0, EOSLoadLock::None, false, EOSBasePlacement::Over },
+		{ TEXT("/OpenStations/Buildable/Base/Build_OS_FluidUnder.Build_OS_FluidUnder_C"), false, 900.0, EOSLoadLock::None, false, EOSBasePlacement::Under },
+		{ TEXT("/OpenStations/Buildable/Base/Build_OS_FluidInOver.Build_OS_FluidInOver_C"), false, 900.0, EOSLoadLock::Load, false, EOSBasePlacement::Over },
+		{ TEXT("/OpenStations/Buildable/Base/Build_OS_FluidInUnder.Build_OS_FluidInUnder_C"), false, 900.0, EOSLoadLock::Load, false, EOSBasePlacement::Under },
+		{ TEXT("/OpenStations/Buildable/Base/Build_OS_FluidOutOver.Build_OS_FluidOutOver_C"), false, 900.0, EOSLoadLock::Unload, false, EOSBasePlacement::Over },
+		{ TEXT("/OpenStations/Buildable/Base/Build_OS_FluidOutUnder.Build_OS_FluidOutUnder_C"), false, 900.0, EOSLoadLock::Unload, false, EOSBasePlacement::Under },
+		// Side-port over/under variants (ports on the box's +Y side at the lane's edge).
+		{ TEXT("/OpenStations/Buildable/Base/Build_OS_FreightOverSide.Build_OS_FreightOverSide_C"), false, 900.0, EOSLoadLock::None, false, EOSBasePlacement::Over },
+		{ TEXT("/OpenStations/Buildable/Base/Build_OS_FreightUnderSide.Build_OS_FreightUnderSide_C"), false, 900.0, EOSLoadLock::None, false, EOSBasePlacement::Under },
+		{ TEXT("/OpenStations/Buildable/Base/Build_OS_FreightInOverSide.Build_OS_FreightInOverSide_C"), false, 900.0, EOSLoadLock::Load, false, EOSBasePlacement::Over },
+		{ TEXT("/OpenStations/Buildable/Base/Build_OS_FreightInUnderSide.Build_OS_FreightInUnderSide_C"), false, 900.0, EOSLoadLock::Load, false, EOSBasePlacement::Under },
+		{ TEXT("/OpenStations/Buildable/Base/Build_OS_FreightOutOverSide.Build_OS_FreightOutOverSide_C"), false, 900.0, EOSLoadLock::Unload, false, EOSBasePlacement::Over },
+		{ TEXT("/OpenStations/Buildable/Base/Build_OS_FreightOutUnderSide.Build_OS_FreightOutUnderSide_C"), false, 900.0, EOSLoadLock::Unload, false, EOSBasePlacement::Under },
+		{ TEXT("/OpenStations/Buildable/Base/Build_OS_FluidOverSide.Build_OS_FluidOverSide_C"), false, 900.0, EOSLoadLock::None, false, EOSBasePlacement::Over },
+		{ TEXT("/OpenStations/Buildable/Base/Build_OS_FluidUnderSide.Build_OS_FluidUnderSide_C"), false, 900.0, EOSLoadLock::None, false, EOSBasePlacement::Under },
+		{ TEXT("/OpenStations/Buildable/Base/Build_OS_FluidInOverSide.Build_OS_FluidInOverSide_C"), false, 900.0, EOSLoadLock::Load, false, EOSBasePlacement::Over },
+		{ TEXT("/OpenStations/Buildable/Base/Build_OS_FluidInUnderSide.Build_OS_FluidInUnderSide_C"), false, 900.0, EOSLoadLock::Load, false, EOSBasePlacement::Under },
+		{ TEXT("/OpenStations/Buildable/Base/Build_OS_FluidOutOverSide.Build_OS_FluidOutOverSide_C"), false, 900.0, EOSLoadLock::Unload, false, EOSBasePlacement::Over },
+		{ TEXT("/OpenStations/Buildable/Base/Build_OS_FluidOutUnderSide.Build_OS_FluidOutUnderSide_C"), false, 900.0, EOSLoadLock::Unload, false, EOSBasePlacement::Under },
+		// Frame-only over/under station and empty bases. Their name sign stands inside the 8 m lane, so it needs no box.
+		{ TEXT("/OpenStations/Buildable/Base/Build_OS_StationOver.Build_OS_StationOver_C"), false, 300.0, EOSLoadLock::None, false, EOSBasePlacement::Over },
+		{ TEXT("/OpenStations/Buildable/Base/Build_OS_StationUnder.Build_OS_StationUnder_C"), false, 300.0, EOSLoadLock::None, false, EOSBasePlacement::Under, false },
+		{ TEXT("/OpenStations/Buildable/Base/Build_OS_EmptyOver.Build_OS_EmptyOver_C"), false, 300.0, EOSLoadLock::None, false, EOSBasePlacement::Over },
+		{ TEXT("/OpenStations/Buildable/Base/Build_OS_EmptyUnder.Build_OS_EmptyUnder_C"), false, 300.0, EOSLoadLock::None, false, EOSBasePlacement::Under, false },
 	};
+	/** Over/under bases (8 m wide): half the clearance lane's width, and how high the over-track frame / how deep the pit
+	 * reaches. 5 cm short of the 8 m, so side by side at 8 m two lanes don't touch: touching lanes are an exact-zero
+	 * overlap test (dev74: a base aimed 8 m beside another overlapped after a 1 m snap; with no margin, any snap drift
+	 * blocks the neighbour). */
+	inline constexpr double VerticalHalfWidth = 395.0;
+	/** The over-track frame's top (VERTICAL_FRAME_Z in Tools/create_assets.py: box Z 966..1599; the top ports at the port housings' mouths, Z 1624 belts / 1639 pipes). */
+	inline constexpr double OverFrameTop = 1680.0;
+	inline constexpr double UnderPitBottom = -1000.0;
 	/**
 	 * Footprint in the base's frame (cm): the track envelope's half width (= the back edge), the deck's far edge, half
 	 * the length, and the train envelope's height. Nothing is claimed above these, so gantries can reach over a

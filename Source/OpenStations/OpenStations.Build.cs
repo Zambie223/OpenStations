@@ -47,6 +47,9 @@ public class OpenStations : ModuleRules
 		// Runtime slicing (OSRuntimeSlice): mesh descriptions for UStaticMesh::BuildFromMeshDescriptions. Both modules
 		// ship with the game and both dedicated servers (Win64 and Linux).
 		PrivateDependencyModuleNames.AddRange(new string[] { "MeshDescription", "StaticMeshDescription" });
+		// The under-track lift moves the base's own track down with it: its lightweight instances (FInstanceOwnershipHandle,
+		// exported by the game's AbstractInstance module on Windows and Linux).
+		PrivateDependencyModuleNames.Add("AbstractInstance");
 		// Dev commands only (the loader film's JPG frames): interfaces, called through the loaded module.
 		PrivateDependencyModuleNames.AddRange(new string[] { "ImageCore", "ImageWrapper" });
 	}

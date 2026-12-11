@@ -553,9 +553,9 @@ AFGBuildable* AOSStationPiece::FindBackToBackPartner(const AFGBuildable* Base)
 {
 	const OpenStations::FBaseFootprint* Mine = Base ? OpenStations::BaseHooks::FindFootprint(Base->GetClass()) : nullptr;
 	UWorld* World = Base ? Base->GetWorld() : nullptr;
-	if (!Mine || !World)
+	if (!Mine || !World || Mine->Placement != OpenStations::EOSBasePlacement::Side)
 	{
-		return nullptr;
+		return nullptr;   // over/under bases have no back-to-back partner (and no gantry)
 	}
 	const FTransform BaseTransform = Base->GetActorTransform();
 	const double MySign = Mine->bDeckOnMinusY ? -1.0 : 1.0;

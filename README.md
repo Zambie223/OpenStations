@@ -2,11 +2,11 @@
 
 Modular, compact train stations for Satisfactory. Build one-sided station, freight, fluid and empty platform bases that sit back to back on tracks 8 m apart, then add gantries (halves of the game's own station, freight and fluid gantries), walkways and middle spans on top. Open source (GPL-3.0), so anyone can fix it or build on it.
 
-**Status: pre-release (0.1.1).** Built for game version 1.2.5.1 (build 520140) with SML 3.12.1. Tested in automated runs: single player, a listen server with a second player, and Windows and Linux dedicated servers with a player joined (building, loading a save, lights), plus a train docking at loading-only and unloading-only freight and fluid bases and moving cargo in and out. New in 0.1.1 and so far tested in single player only: the over-track and under-track bases, and conveyor lifts on ports facing up or down. Not yet played by hand in a long-running save: **back up your save before trying it**, and see [Known issues](#known-issues). As with any mod, removing it later removes everything built with it, stations included.
+**Status: pre-release (0.1.2).** Built for game version 1.2.5.1 (build 520140) with SML 3.12.1. Tested in automated runs: single player, a listen server with a second player, and Windows and Linux dedicated servers with a player joined (building, loading a save, lights), plus a train docking at loading-only and unloading-only freight and fluid bases and moving cargo in and out. So far tested in single player only: the over-track and under-track bases, conveyor lifts on ports facing up or down, and the closed join between back-to-back Station Gantries. Not yet played by hand in a long-running save: **back up your save before trying it**, and see [Known issues](#known-issues). As with any mod, removing it later removes everything built with it, stations included.
 
 ## Pieces
 
-All pieces are in the build menu under **Vehicles → Open Stations**. Each base unlocks as soon as you have the matching vanilla building's recipe (Monorail Train Technology in the vanilla game), however you got it (the add-on pieces come with the station), so mods that move those unlocks (such as Satisfactory Plus) should carry ours along. Not tested with Satisfactory Plus yet: its current version doesn't run on game version 1.2.5.1.
+All pieces are in their own **Open Stations** tab in the build menu, right after Transport. With a piece in the build gun, the game's quick switch key changes to the related pieces. Each base unlocks as soon as you have the matching vanilla building's recipe (Monorail Train Technology in the vanilla game), however you got it (the add-on pieces come with the station), so mods that move those unlocks (such as Satisfactory Plus) should carry ours along. Not tested with Satisfactory Plus yet: its current version doesn't run on game version 1.2.5.1.
 
 **Bases** (these are the working train buildings and cost the same as their vanilla versions):
 
@@ -14,10 +14,10 @@ All pieces are in the build menu under **Vehicles → Open Stations**. Each base
 |---|---|
 | Station Base, Station Base (Mirrored) | The train station. The mirrored one has its deck on the other side, for back-to-back pairs. |
 | Freight Base, (Ports Below), (Ports Above) | Freight platform. Conveyor ports on the deck's outer edge, under the deck, or on top. |
-| Fluid Freight Base, (Ports Below), (Ports Above) | Fluid platform, with the same three port directions for pipes. |
-| Empty Platform Base | Empty platform. |
-| Freight Base and Fluid Freight Base (Over Track), (Under Track), (Over Track, Side Ports), (Under Track, Side Ports) | One foundation (8 m) wide: the box stands over the track on a frame, or the car is lowered into a pit under it. Ports on top (over), underneath (under) or on one side at the base's edge. See [Over-track and under-track bases](#over-track-and-under-track-bases). |
-| Station Base and Empty Platform Base (Over Track), (Under Track) | A frame only, one foundation wide, to line up with the over-track and under-track bases. The station keeps its name sign and power outlet. |
+| Fluid Base, (Ports Below), (Ports Above) | Fluid platform, with the same three port directions for pipes. |
+| Empty Base | Empty platform. |
+| Freight Base and Fluid Base (Over Track), (Under Track), (Over, Side), (Under, Side) | One foundation (8 m) wide: the box stands over the track on a frame, or the car is lowered into a pit under it. Ports on top (over), underneath (under) or on one side at the base's edge. See [Over-track and under-track bases](#over-track-and-under-track-bases). |
+| Station Base and Empty Base (Over Track), (Under Track) | A frame only, one foundation wide, to line up with the over-track and under-track bases. The station keeps its name sign and power outlet. |
 
 Every freight and fluid port has a port housing like the game's own buildings: orange for inputs, blue for outputs. Belt ports facing up or down sit in a small floor hole, like the game's conveyor lift floor hole: aim a conveyor lift at the hole and it connects to the port.
 
@@ -31,7 +31,7 @@ Picking a base from the menu always starts with 2 inputs and 2 outputs. Sampling
 
 | Piece | Snaps onto | Cost |
 |---|---|---|
-| Gantry (Station, Freight Platform or Fluid Platform style) | a base | 6 Steel Beam, 6 Steel Pipe |
+| Station Gantry, Freight Gantry, Fluid Gantry | a base | 6 Steel Beam, 6 Steel Pipe |
 | Gantry Walkway | a gantry (the catwalk on its tower; a narrower one beside the crane on crane gantries; on freight and fluid bases a ladder runs up the back of the base to it) | 4 Iron Plate, 4 Iron Rod |
 | Middle Span (one per style) | a gantry's tip, over the next track | 4 Steel Beam, 4 Steel Pipe |
 
@@ -41,7 +41,7 @@ The three gantry styles are the gantries of the game's Train Station, Freight Pl
 - **Gantries come in pairs.** Build a gantry on a base that has a base back to back with it, and the matching gantry is built on that base too; the same happens when you build a base behind one that already has a gantry. The matching gantry is free, since the two halves make one gantry over both tracks; dismantling it refunds nothing.
 - **Using a piece opens its base.** Aim at a gantry or walkway and use it to open the station or platform below; you don't have to aim at the base.
 - **Pieces follow their base.** Dismantling a base also dismantles its gantries and the pieces on them.
-- **Cargo moves in from the side, or by crane.** While a freight car loads or unloads, a shutter in the platform's container box opens, and two arms reach out, grip the container (or a fluid car's tank) and pull it in or set it on the car. Build a Freight Platform or Fluid Platform gantry on a freight or fluid base and the game's own crane does it instead, over the top along that gantry's beam; the Station gantry keeps the side loader. It's only what you see: transfer times and amounts are the game's own.
+- **Cargo moves in from the side, or by crane.** While a freight car loads or unloads, a shutter in the platform's container box opens, and two arms reach out, grip the container (or a fluid car's tank) and pull it in or set it on the car. Build a Freight Gantry or Fluid Gantry on a freight or fluid base and the game's own crane does it instead, over the top along that gantry's beam; the Station gantry keeps the side loader. It's only what you see: transfer times and amounts are the game's own.
 - **Power:** pieces pass power through hidden connections, so one power line can feed a whole row of platforms.
 - **Station sign and outlet.** A station base has a small name sign on its deck with a power outlet on top that takes up to 4 power lines, so a station needs no gantry for its name or its power.
 
@@ -51,7 +51,7 @@ These bases are one foundation (8 m) wide and take no gantry, so they can stand 
 
 - **Over track:** the box stands on a frame over the track. When a freight car docks, a hatch under the box drops open, a spreader comes down on cables, lifts the container up into the box (or sets it down on the car), and the hatch closes again. Fluid cars work the same way with their tank.
 - **Under track:** the car is lowered into a concrete pit. Its couplers unlatch, a lift takes the car and its stretch of track down, covers roll shut over the pit while the container is taken off (or put on), then the car comes back up and couples again.
-- **Side ports:** the (Side Ports) versions have their ports on one side at the base's edge instead of on top or underneath, so they are only usable at the end of a row or next to a gap.
+- **Side ports:** the (Over, Side) and (Under, Side) versions have their ports on one side at the base's edge instead of on top or underneath, so they are only usable at the end of a row or next to a gap.
 
 As with the side loader and the crane, it's only what you see: transfer times and amounts are the game's own.
 
@@ -85,11 +85,9 @@ Open Stations isn't on the Satisfactory Mod Repository yet, so the Satisfactory 
 
 ## Known issues
 
-- Most build menu entries show a placeholder icon (the game's station icon).
-- Two Station-style gantries meeting back to back show a small step where their beams join, and the Station-style gantry's tower has rough edges where its catwalk was cut off.
+- The Station Gantry's tower has rough edges where its catwalk was cut off.
 - A small step where a station's deck meets a freight or fluid platform's deck.
 - The side loader has no sounds yet.
-- When a train arrives to unload, the car's container disappears for a moment before the loader reaches it.
 - The wide catwalk on freight and fluid bases still has its short ladder down to the container box's roof, which leads nowhere; use the ladder up the back of the base.
 - The cargo animations (side loader and crane) haven't been checked from a second player's view yet.
 

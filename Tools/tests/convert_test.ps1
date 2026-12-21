@@ -85,6 +85,7 @@ $convertValue = if ($ConversionOff) { 'false' } else { 'true' }
 & python -I $Rename $Source "$SaveDir\$LoadName.sav" $OldSession $NewSession
 if ($LASTEXITCODE -ne 0) { 'rename_session.py failed'; exit 1 }
 
+$serverList = Save-ServerList  # before the launch; put back in the finally block
 $result = 'TIMEOUT'
 $gusBackup = $null
 try {
@@ -148,6 +149,7 @@ try {
 finally {
   $null = Stop-GameAndWait { Get-Game }
   $ErrorActionPreference = 'Continue'  # from here on, one failed step must not skip the rest of the restore
+  Restore-ServerList $serverList { Get-Game }
   Get-ChildItem $SaveDir -Filter "${NewSession}*.sav" -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force; "removed test save: $($_.Name)" }
   if ($null -ne $gusBackup) { [IO.File]::WriteAllText("$Cfg\GameUserSettings.ini", $gusBackup) }
   Copy-Item $GameLog "$Out\FactoryGame.log" -Force -ErrorAction SilentlyContinue

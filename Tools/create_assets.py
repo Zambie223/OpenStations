@@ -4,7 +4,8 @@ Run from the project root with the editor closed:
   UnrealEditor-Cmd.exe FactoryGame.uproject -run=pythonscript -script="<this file>" -unattended -nullrhi -nosplash
 
 Phase 2 assets (class paths are saved in save files: never rename them once a release is out):
-  /OpenStations/Buildable/SC_OpenStations                         build menu subcategory (Vehicles > Open Stations)
+  /OpenStations/Buildable/Menu/BC_OpenStations, SC_OS_<Section>   own build menu tab and its sections
+  /OpenStations/Buildable/Menu/QSG_OS_<Group>                     quick-switch groups (cycle within a group)
   /OpenStations/Buildable/Base/Build_OS_<Piece>                   Blueprint child of the matching vanilla piece
   /OpenStations/Buildable/Base/Desc_OS_<Piece>, Recipe_OS_<Piece> descriptor and build gun recipe
   /OpenStations/Schematics/Schematic_OS_<Group>                   hidden custom schematics, granted in code when the
@@ -20,6 +21,7 @@ referenced, never copied. Everything is updated in place, so re-running is safe.
 """
 import builtins
 import math
+import os
 
 import unreal
 
@@ -199,7 +201,8 @@ def port_frames(kind, layout, direction):
 
 CARGO_VANILLA = {"Freight": ("Build_TrainDockingStation", "Desc_TrainDockingStation", "Recipe_TrainDockingStation"),
                  "Fluid": ("Build_TrainDockingStationLiquid", "Desc_TrainDockingStationLiquid", "Recipe_TrainDockingStationLiquid")}
-CARGO_WORDS = {"Freight": ("Freight", "freight cars", "belt"), "Fluid": ("Fluid Freight", "fluid freight cars", "pipe")}
+# Names: the build menu shows two lines of about 16 characters, so a name must fit that to tell the pieces apart.
+CARGO_WORDS = {"Freight": ("Freight", "freight cars", "belt"), "Fluid": ("Fluid", "fluid freight cars", "pipe")}
 CARGO_MENU_ORDER = {"Freight": 1.0, "Fluid": 3.0}
 
 
@@ -208,7 +211,7 @@ def cargo_texts(kind, layout, direction):
     noun, cars, port = CARGO_WORDS[kind]
     display = {"": f"{noun} Base", "In": f"{noun} Loading Base", "Out": f"{noun} Unloading Base"}[layout]
     display += {"": "", "Below": " (Ports Below)", "Up": " (Ports Above)", "Over": " (Over Track)", "Under": " (Under Track)",
-                "OverSide": " (Over Track, Side Ports)", "UnderSide": " (Under Track, Side Ports)"}[direction]
+                "OverSide": " (Over, Side)", "UnderSide": " (Under, Side)"}[direction]
     what = {"": f"Loads and unloads {cars}.",
             "In": f"Loads {cars} from four {port} inputs. Always loads: it has no outputs.",
             "Out": f"Unloads {cars} to four {port} outputs. Always unloads: it has no inputs."}[layout]
@@ -246,7 +249,7 @@ for _kind, _vanilla in CARGO_VANILLA.items():
             PIECES[_name] = (*_vanilla, *cargo_texts(_kind, _layout, _direction), (_kind, _layout, _direction),
                              CARGO_MENU_ORDER[_kind] + 0.1 * _direction_index)
             (LAYOUT_ONLY if _layout else CARGO_PIECES[_kind]).append(_name)
-PIECES["Empty"] = ("Build_TrainPlatformEmpty", "Desc_TrainPlatformEmpty", "Recipe_TrainPlatformEmpty", "Empty Platform Base",
+PIECES["Empty"] = ("Build_TrainPlatformEmpty", "Desc_TrainPlatformEmpty", "Recipe_TrainPlatformEmpty", "Empty Base",
                    "A platform with no function, to fill gaps in a station.", None, 5)
 # Over/under station and empty bases: the frame only (no box), one foundation wide, to line up with the over/under cargo
 # bases. The station keeps its name sign and power outlet, on the frame's +Y side. The under ones have no pit (nothing to
@@ -281,8 +284,8 @@ def skeleton_location(piece):
 SCHEMATICS = {
     "Station": ("Station Base", ["Station", "StationRight", "StationOver", "StationUnder"]),
     "Freight": ("Freight Bases", CARGO_PIECES["Freight"]),
-    "Fluid": ("Fluid Freight Bases", CARGO_PIECES["Fluid"]),
-    "Empty": ("Empty Platform Base", ["Empty", "EmptyOver", "EmptyUnder"]),
+    "Fluid": ("Fluid Bases", CARGO_PIECES["Fluid"]),
+    "Empty": ("Empty Bases", ["Empty", "EmptyOver", "EmptyUnder"]),
 }
 
 # ---- Phase 3: gantries, walkway, end stops ----------------------------------------------------------------------
@@ -301,9 +304,13 @@ IRON_ROD = f"{GAME}/Resource/Parts/IronRod/Desc_IronRod.Desc_IronRod_C"
 # the same place in base space: the beam (the vanilla gantry's, at its vanilla height) reaches the pair midpoint (base
 # Y -400), so rows of mixed bases line up and the middle pieces need one height.
 KIT_SETS = {"S": (972.0, 0.0), "C": (1095.0, 740.0)}
-KIT_TAG = {"S": "OSKit_S", "C": "OSKit_C", "K": "OSKit_K"}
-# Walkways have a third set: the narrow catwalk on a crane gantry (Freight/Fluid Platform gantry on a freight/fluid base).
-WALKWAY_KITS = ("S", "C", "K")
+KIT_TAG = {"S": "OSKit_S", "C": "OSKit_C", "K": "OSKit_K", "F": "OSKit_F"}
+# Walkways have two more sets: the narrow catwalk on a crane gantry (Freight/Fluid Gantry on a freight/fluid base),
+# K; and the catwalk of the station gantry's other half on a station/empty base, F (S mirrored along the track).
+WALKWAY_KITS = ("S", "C", "K", "F")
+# Gantry styles whose roof is lopsided along the track: in a back-to-back pair one gantry shows the vanilla gantry's other
+# half (AOSStationPiece::UpdateHalf), mesh Gantry_<style>_<kit>_Far.
+TWO_HALVES = ("Station",)
 PAIR_MID_BASE_Y = 400.0      # base space: beams reach Y -400, the midpoint between two back-to-back tracks
 MIDDLE_SLOT_BASE_Z = 1850.0  # base space: Modular Stations' middle position is (0, -800, 1850) (measured in a converted save)
 # Gantry styles: the vanilla gantry each is cut from (OSRuntimeSlice.cpp), and the height of its beam's underside (base
@@ -364,6 +371,10 @@ for _style in STYLES:
 PLACEHOLDER_MESHES["Walkway_S"] = ((-800.0, -180.0, 740.0), (800.0, 284.0, 800.0))
 PLACEHOLDER_MESHES["Walkway_C"] = ((-800.0, -180.0, 600.0), (800.0, 592.0, 660.0))
 PLACEHOLDER_MESHES["Walkway_K"] = ((-800.0, 272.0, 600.0), (800.0, 592.0, 660.0))
+PLACEHOLDER_MESHES["Walkway_F"] = PLACEHOLDER_MESHES["Walkway_S"]
+for _style in TWO_HALVES:
+    for _kit in KIT_SETS:
+        PLACEHOLDER_MESHES[f"Gantry_{_style}_{_kit}_Far"] = PLACEHOLDER_MESHES[f"Gantry_{_style}_{_kit}"]
 PLACEHOLDER_MESHES["NameSign"] = ((-22.0, -572.0, -92.0), (22.0, 572.0, 92.0))
 PLACEHOLDER_MATERIAL = "/Game/FactoryGame/Buildable/-Shared/Material/MI_Factory_01"
 SEED_MESH = "/Engine/BasicShapes/Cube"  # duplicated, then rebuilt as our slab (Python has no StaticMesh factory)
@@ -430,7 +441,7 @@ def gantry_points():
 GANTRY_CLEARANCE = ((-180.0, 0.0, 900.0), (1220.0, 300.0, 1600.0))  # X -790..430
 # Player-facing style names: after the game building each style comes from. The internal names
 # (STYLES) are the short forms, in class and mesh names. Older builds named them Square/Round.
-STYLE_NAME = {"Station": "Station", "Freight": "Freight Platform", "Fluid": "Fluid Platform"}
+STYLE_NAME = {"Station": "Station", "Freight": "Freight", "Fluid": "Fluid"}
 STYLE_SOURCE = {"Station": "Train Station", "Freight": "Freight Platform", "Fluid": "Fluid Freight Platform"}
 STATION_PIECES = {}
 # Gantries that bring the vanilla crane to a freight or fluid base (OSCraneDrive); the Station style keeps the side loader.
@@ -454,13 +465,39 @@ for _style in STYLES:
         ((0.0, 0.0, 0.0), (1600.0, 760.0, 300.0)),
         [("OS_Socket", "MiddleSocket", (0.0, 0.0, 0.0), 0.0, None)])
 STATION_PIECES["Walkway"] = (
-    "WALKWAY", "Gantry Walkway", "The catwalk on a gantry's tower. Snaps onto a gantry. On a Freight or Fluid Platform "
-    "gantry over a freight or fluid base it is a narrower one, clear of the crane.",
+    "WALKWAY", "Gantry Walkway", "The catwalk on a gantry's tower. Snaps onto a gantry. On a Freight or Fluid "
+    "Gantry over a freight or fluid base it is a narrower one, clear of the crane.",
     [(IRON_PLATE, 4), (IRON_ROD, 4)],
     ((0.0, 52.0, 730.0), (1580.0, 460.0, 340.0)),
     [("OS_Socket", "WalkwaySocket", (0.0, 0.0, 0.0), 0.0, None)])
 STATION_PIECE_ORDER = ["Gantry_Station", "Gantry_Freight", "Gantry_Fluid", "Walkway", "Span_Station", "Span_Freight", "Span_Fluid"]
 PIECES_SCHEMATIC = "Pieces"
+
+# ---- Build menu: our own tab, its sections and quick-switch groups ----
+# The tab sits right after the vanilla Transport tab (BC_Vehicles), with a plain white glyph like the vanilla tabs'
+# (Tools/icons/Tab_OpenStations.png, drawn by Tools/make_build_icons.py). Layout-only classes have no menu place.
+MENU_DIR = f"{ROOT}/Buildable/Menu"
+OLD_SUBCATEGORY = f"{ROOT}/Buildable/SC_OpenStations"   # the menu before the own tab; removed so it does not ship
+MENU_TAB = "BC_OpenStations"
+MENU_TAB_ICON = "Tab_OpenStations"
+# (asset suffix, section title, pieces in it), in menu order
+MENU_SECTIONS = [
+    ("Stations", "Station Bases", ["Station", "StationRight", "StationOver", "StationUnder"]),
+    ("Freight", "Freight Bases", list(CARGO_PIECES["Freight"])),
+    ("Fluid", "Fluid Bases", list(CARGO_PIECES["Fluid"])),
+    ("Empty", "Empty Bases", ["Empty", "EmptyOver", "EmptyUnder"]),
+    ("Pieces", "Gantries and Gantry Pieces", list(STATION_PIECE_ORDER)),
+]
+# Quick switch (the game's key that cycles between related buildings while one is in the build gun): each base family,
+# the three gantries and the three middle spans. The walkway has no relatives.
+QUICK_SWITCH = {
+    "Station": ["Station", "StationRight", "StationOver", "StationUnder"],
+    "Freight": list(CARGO_PIECES["Freight"]),
+    "Fluid": list(CARGO_PIECES["Fluid"]),
+    "Empty": ["Empty", "EmptyOver", "EmptyUnder"],
+    "Gantry": [n for n in STATION_PIECE_ORDER if n.startswith("Gantry_")],
+    "Span": [n for n in STATION_PIECE_ORDER if n.startswith("Span_")],
+}
 
 # ---- Visuals: cut from the vanilla gantries at runtime (OSRuntimeSlice.cpp) ------------------------------------------
 # Each piece shows our placeholder meshes (SM_OS_<name>, plain boxes) whose data the game replaces at engine start.
@@ -518,6 +555,12 @@ def light_tags(kit):
     return ([KIT_TAG[kit]] if kit else []) + [LIGHT_TAG]
 
 
+def far_half_meshes(name):
+    """{kit mesh: the other half's} of a gantry, for a back-to-back pair (TWO_HALVES); {} for every other piece."""
+    style = name.split("_", 1)[1] if name.startswith("Gantry_") else None
+    return {placeholder(f"{name}_{kit}"): placeholder(f"{name}_{kit}_Far") for kit in KIT_SETS} if style in TWO_HALVES else {}
+
+
 def kit_for(name):
     """[(mesh, location, yaw, scale, kit set or None, extra tags)]"""
     if name.startswith("Gantry_"):
@@ -541,7 +584,8 @@ def kit_for(name):
 # yaw -90, scale (1, 1.08, 11) of the class's 32 cm box (Z 108..812). In the walkway's frame (OSRuntimeSlice.cpp
 # WalkwayRecipe: + (0, 1004, ShiftZ), then turned 180): (-410, 211, 460 + ShiftZ), yaw 90; ShiftZ 0 (S), -140 (C).
 LADDER_CLASS = "/Game/FactoryGame/Buildable/-Shared/Ladder/BP_LadderComponent.BP_LadderComponent_C"
-WALKWAY_LADDERS = {"S": (-410.0, 211.0, 460.0), "C": (-410.0, 211.0, 320.0)}
+# F is the +Y catwalk, not turned: its ladder is at X +410, against that half's tower.
+WALKWAY_LADDERS = {"S": (-410.0, 211.0, 460.0), "C": (-410.0, 211.0, 320.0), "F": (410.0, 211.0, 460.0)}
 LADDER_YAW = 90.0
 LADDER_SCALE = (1.0, 1.0800781, 11.0)
 # The cargo catwalks (C, K; floor top base Z 1400, back edge base Y 1315) are reached from the ground by a ladder up the
@@ -868,13 +912,64 @@ def remove_stale_components(blueprint, keep, prefixes):
         info(f"Removed stale component {name}")
 
 
-def make_subcategory():
-    blueprint, cls, cdo = get_or_create_blueprint(f"{ROOT}/Buildable", "SC_OpenStations", must_load_class(SC_TRAINS))
+def import_ui_texture(source, asset_name):
+    """A PNG under Tools/icons as a UI texture in ICON_DIR (as the menu icons)."""
+    if not os.path.isfile(source):
+        fail(f"no picture {source} (python Tools/make_build_icons.py)")
+    task = unreal.AssetImportTask()
+    task.set_editor_property("filename", source)
+    task.set_editor_property("destination_path", ICON_DIR)
+    task.set_editor_property("destination_name", asset_name)
+    task.set_editor_property("replace_existing", True)
+    task.set_editor_property("automated", True)
+    task.set_editor_property("save", False)
+    unreal.AssetToolsHelpers.get_asset_tools().import_asset_tasks([task])
+    texture = unreal.load_asset(f"{ICON_DIR}/{asset_name}")
+    if not isinstance(texture, unreal.Texture2D):
+        fail(f"importing {source} made no texture")
+    texture.set_editor_property("lod_group", unreal.TextureGroup.TEXTUREGROUP_UI)
+    texture.set_editor_property("compression_settings", unreal.TextureCompressionSettings.TC_DEFAULT)
+    texture.set_editor_property("srgb", True)
+    texture.set_editor_property("never_stream", True)
+    save(texture, asset_name)
+    return texture
+
+
+def make_menu():
+    """The tab, its sections and the quick-switch groups: (tab class, {piece: section class}, {piece: group class})."""
+    if unreal.EditorAssetLibrary.does_asset_exist(OLD_SUBCATEGORY):
+        if not unreal.EditorAssetLibrary.delete_asset(OLD_SUBCATEGORY):
+            fail(f"could not remove the old subcategory {OLD_SUBCATEGORY}")
+        info(f"Removed the old subcategory {OLD_SUBCATEGORY}")
+    vehicles = unreal.get_default_object(must_load_class(BC_VEHICLES))
+    blueprint, tab, cdo = get_or_create_blueprint(MENU_DIR, MENU_TAB, unreal.FGBuildCategory)
     cdo.set_editor_property("m_display_name", "Open Stations")
-    trains_priority = unreal.get_default_object(must_load_class(SC_TRAINS)).get_editor_property("m_menu_priority")
-    cdo.set_editor_property("m_menu_priority", trains_priority + 0.5)
-    save(blueprint, "SC_OpenStations")
-    return cls
+    cdo.set_editor_property("m_menu_priority", vehicles.get_editor_property("m_menu_priority") + 0.5)
+    brush = vehicles.get_editor_property("m_category_icon")   # the vanilla tab's size and tint, our picture
+    brush.set_editor_property("resource_object", import_ui_texture(os.path.join(ICON_SOURCE, f"{MENU_TAB_ICON}.png"), f"T_OS_{MENU_TAB_ICON}"))
+    cdo.set_editor_property("m_category_icon", brush)
+    save(blueprint, MENU_TAB)
+    info(f"{MENU_TAB}: priority {cdo.get_editor_property('m_menu_priority')} (Transport {vehicles.get_editor_property('m_menu_priority')})")
+    sections = {}
+    for index, (suffix, title, pieces) in enumerate(MENU_SECTIONS):
+        blueprint, section, cdo = get_or_create_blueprint(MENU_DIR, f"SC_OS_{suffix}", must_load_class(SC_TRAINS))
+        cdo.set_editor_property("m_display_name", title)
+        cdo.set_editor_property("m_menu_priority", float(index))
+        save(blueprint, f"SC_OS_{suffix}")
+        sections.update({piece: section for piece in pieces})
+    groups = {}
+    for suffix, pieces in QUICK_SWITCH.items():
+        blueprint, group, _ = get_or_create_blueprint(MENU_DIR, f"QSG_OS_{suffix}", unreal.FGQuickSwitchGroup)
+        save(blueprint, f"QSG_OS_{suffix}")
+        groups.update({piece: group for piece in pieces})
+    return tab, sections, groups
+
+
+def set_menu_place(cdo, piece, menu):
+    tab, sections, groups = menu
+    cdo.set_editor_property("m_category", tab)
+    cdo.set_editor_property("m_sub_categories", [sections[piece]])
+    cdo.set_editor_property("m_quick_switch_group", groups.get(piece))
 
 
 def port_is_input(template, kind):
@@ -914,8 +1009,63 @@ def configure_cargo_ports(blueprint, piece, cargo):
     info(f"Build_OS_{piece}: ports {direction or 'Side'}, {inputs} in, {4 - inputs} out")
 
 
-def make_piece(piece, subcategory):
-    vanilla_build, vanilla_desc, vanilla_recipe, display, description, cargo, order = PIECES[piece]
+# ---- Build menu icons -------------------------------------------------------------------------------------------
+# Tools/icons/Icon_<menu entry>.png (256 x 256, transparent): renders of the real placed pieces from a dev test run with
+# badges added by Tools/make_build_icons.py. A layout-only class uses its mixed-layout menu entry's icon.
+ICON_DIR = f"{ROOT}/Icons"
+ICON_SOURCE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "icons")
+_icons = {}
+
+
+def icon_name(piece):
+    """The menu entry whose picture a piece uses: its own, or, for a layout-only class, its mixed-layout entry's."""
+    cargo = PIECES[piece][5] if piece in PIECES else None
+    return f"{cargo[0]}{cargo[2]}" if cargo else piece
+
+
+def icon_texture(piece):
+    name = icon_name(piece)
+    if name in _icons:
+        return _icons[name]
+    source = os.path.join(ICON_SOURCE, f"Icon_{name}.png")
+    if not os.path.isfile(source):
+        fail(f"no icon picture {source} (python Tools/make_build_icons.py)")
+    task = unreal.AssetImportTask()
+    task.set_editor_property("filename", source)
+    task.set_editor_property("destination_path", ICON_DIR)
+    task.set_editor_property("destination_name", f"T_OS_Icon_{name}")
+    task.set_editor_property("replace_existing", True)
+    task.set_editor_property("automated", True)
+    task.set_editor_property("save", False)
+    unreal.AssetToolsHelpers.get_asset_tools().import_asset_tasks([task])
+    texture = unreal.load_asset(f"{ICON_DIR}/T_OS_Icon_{name}")
+    if not isinstance(texture, unreal.Texture2D):
+        fail(f"importing {source} made no texture")
+    texture.set_editor_property("lod_group", unreal.TextureGroup.TEXTUREGROUP_UI)
+    texture.set_editor_property("compression_settings", unreal.TextureCompressionSettings.TC_DEFAULT)
+    texture.set_editor_property("srgb", True)
+    texture.set_editor_property("never_stream", True)
+    save(texture, f"T_OS_Icon_{name}")
+    _icons[name] = texture
+    return texture
+
+
+def remove_stale_icons():
+    """An icon texture no longer used would stay in Content and ship (the content folder persists between builds)."""
+    for asset in unreal.EditorAssetLibrary.list_assets(ICON_DIR, recursive=False):
+        package = asset.split(".")[0]
+        short = package.rsplit("/", 1)[-1]
+        if short.startswith("T_OS_Icon_") and short[len("T_OS_Icon_"):] not in _icons:
+            if not unreal.EditorAssetLibrary.delete_asset(package):
+                fail(f"could not remove the stale icon {package}")
+            info(f"Removed stale icon {package}")
+    unused = sorted(f for f in os.listdir(ICON_SOURCE) if f.startswith("Icon_") and f.endswith(".png") and f[5:-4] not in _icons)
+    if unused:
+        info(f"Icon pictures no menu entry uses (left out): {', '.join(unused)}")
+
+
+def make_piece(piece, menu):
+    vanilla_build, _, vanilla_recipe, display, description, cargo, order = PIECES[piece]
     directory = f"{ROOT}/Buildable/Base"
 
     blueprint, build_class, cdo = get_or_create_blueprint(directory, f"Build_OS_{piece}", must_load_class(vanilla(vanilla_build)))
@@ -1069,16 +1219,19 @@ def make_piece(piece, subcategory):
     unreal.BlueprintEditorLibrary.compile_blueprint(blueprint)
     save(blueprint, f"Build_OS_{piece}")
 
-    vanilla_desc_cdo = unreal.get_default_object(must_load_class(vanilla(vanilla_desc)))
     blueprint, desc_class, cdo = get_or_create_blueprint(directory, f"Desc_OS_{piece}", unreal.FGBuildingDescriptor)
     cdo.set_editor_property("m_buildable_class", build_class)
     # A layout-only class has a descriptor (name and icon for anything that looks one up by class) but no menu place.
-    cdo.set_editor_property("m_category", None if piece in LAYOUT_ONLY else must_load_class(BC_VEHICLES))
-    cdo.set_editor_property("m_sub_categories", [] if piece in LAYOUT_ONLY else [subcategory])
+    if piece in LAYOUT_ONLY:
+        cdo.set_editor_property("m_category", None)
+        cdo.set_editor_property("m_sub_categories", [])
+        cdo.set_editor_property("m_quick_switch_group", None)
+    else:
+        set_menu_place(cdo, piece, menu)
     cdo.set_editor_property("m_menu_priority", float(order))
-    # Placeholder icons: the vanilla piece's own, until the mod's icons are made.
-    cdo.set_editor_property("m_small_icon", vanilla_desc_cdo.get_editor_property("m_small_icon"))
-    cdo.set_editor_property("m_persistent_big_icon", vanilla_desc_cdo.get_editor_property("m_persistent_big_icon"))
+    icon = icon_texture(piece)
+    cdo.set_editor_property("m_small_icon", icon)
+    cdo.set_editor_property("m_persistent_big_icon", icon)
     save(blueprint, f"Desc_OS_{piece}")
 
     if piece in LAYOUT_ONLY:
@@ -1087,7 +1240,7 @@ def make_piece(piece, subcategory):
         if unreal.EditorAssetLibrary.does_asset_exist(stale):
             unreal.EditorAssetLibrary.delete_asset(stale)
             info(f"{piece}: removed its old recipe")
-        return None, vanilla_desc_cdo
+        return None
     vanilla_recipe_cdo = unreal.get_default_object(must_load_class(vanilla(vanilla_recipe)))
     ingredients = list(vanilla_recipe_cdo.get_editor_property("m_ingredients"))
     if not ingredients:
@@ -1099,10 +1252,10 @@ def make_piece(piece, subcategory):
     set_produced_in(cdo, BUILD_GUN)
     save(blueprint, f"Recipe_OS_{piece}")
     info(f"{piece}: cost copied from {vanilla_recipe} ({len(ingredients)} ingredients)")
-    return recipe_class, vanilla_desc_cdo
+    return recipe_class
 
 
-def make_schematic(group, recipes, icon_source_desc):
+def make_schematic(group, recipes, icon):
     display = SCHEMATICS[group][0] if group in SCHEMATICS else "Gantries and Gantry Pieces"
     blueprint, cls, cdo = get_or_create_blueprint(f"{ROOT}/Schematics", f"Schematic_OS_{group}", unreal.FGSchematic)
     cdo.set_editor_property("m_type", unreal.SchematicType.EST_CUSTOM)
@@ -1120,11 +1273,10 @@ def make_schematic(group, recipes, icon_source_desc):
     unlock.set_editor_property("m_recipes", recipes)
     cdo.set_editor_property("m_unlocks", [unlock])
 
-    big_icon = icon_source_desc.get_editor_property("m_persistent_big_icon")
     brush = unreal.SlateBrush()
-    brush.set_editor_property("resource_object", big_icon)
+    brush.set_editor_property("resource_object", icon)
     cdo.set_editor_property("m_schematic_icon", brush)
-    cdo.set_editor_property("m_small_schematic_icon", icon_source_desc.get_editor_property("m_small_icon"))
+    cdo.set_editor_property("m_small_schematic_icon", icon)
     save(blueprint, f"Schematic_OS_{group}")
 
 
@@ -1135,7 +1287,7 @@ def clearance_box(centre, size):
     return unreal.Box(c - half, c + half)
 
 
-def make_station_piece(name, subcategory, order, icon_desc):
+def make_station_piece(name, menu, order):
     kind, display, description, cost, (centre, size), points = STATION_PIECES[name]
     directory = f"{ROOT}/Buildable/Pieces"
     blueprint, build_class, cdo = get_or_create_blueprint(directory, f"Build_OS_{name}", must_load_class(PIECE_CLASS))
@@ -1145,6 +1297,13 @@ def make_station_piece(name, subcategory, order, icon_desc):
     cdo.set_editor_property("m_carries_crane", name in CRANE_GANTRIES)
     # The C++ variant mesh stays empty; the visuals are kit components (whole vanilla meshes by reference).
     cdo.set_editor_property("m_default_mesh", None)
+    halves = {}
+    for path, far_path in far_half_meshes(name).items():
+        mesh, far_mesh = unreal.load_asset(path), unreal.load_asset(far_path)
+        if mesh is None or far_mesh is None:
+            fail(f"{path} or {far_path} missing")
+        halves[mesh] = far_mesh
+    cdo.set_editor_property("m_far_half_meshes", halves)
     visual = cdo.get_editor_property("m_visual_mesh")
     visual.modify()
     visual.set_editor_property("static_mesh", None)
@@ -1166,9 +1325,9 @@ def make_station_piece(name, subcategory, order, icon_desc):
         # The ladder segments are looks only (their ladder box is the climbable part).
         part.set_collision_profile_name("NoCollision" if mesh_path == LADDER_MESH else "BlockAllExceptCamera")
         part.set_editor_property("component_tags", [unreal.Name(t) for t in ([KIT_TAG[kit]] if kit else []) + extra_tags])
-        # The station-base set (S) shows until the piece knows its base (and in the build preview); the other set
-        # starts hidden. AOSStationPiece::ApplyKitSet switches them at runtime.
-        shown = kit not in ("C", "K")
+        # The station-base set (S) shows until the piece knows its base (and in the build preview); the other sets
+        # start hidden. AOSStationPiece::ApplyKitSet switches them at runtime.
+        shown = kit in (None, "S")
         part.set_editor_property("visible", shown)
         if not shown:
             part.set_collision_enabled(unreal.CollisionEnabled.NO_COLLISION)
@@ -1231,11 +1390,11 @@ def make_station_piece(name, subcategory, order, icon_desc):
 
     blueprint, desc_class, dcdo = get_or_create_blueprint(directory, f"Desc_OS_{name}", unreal.FGBuildingDescriptor)
     dcdo.set_editor_property("m_buildable_class", build_class)
-    dcdo.set_editor_property("m_category", must_load_class(BC_VEHICLES))
-    dcdo.set_editor_property("m_sub_categories", [subcategory])
+    set_menu_place(dcdo, name, menu)
     dcdo.set_editor_property("m_menu_priority", 10.0 + order)
-    dcdo.set_editor_property("m_small_icon", icon_desc.get_editor_property("m_small_icon"))
-    dcdo.set_editor_property("m_persistent_big_icon", icon_desc.get_editor_property("m_persistent_big_icon"))
+    icon = icon_texture(name)
+    dcdo.set_editor_property("m_small_icon", icon)
+    dcdo.set_editor_property("m_persistent_big_icon", icon)
     save(blueprint, f"Desc_OS_{name}")
 
     blueprint, recipe_class, rcdo = get_or_create_blueprint(directory, f"Recipe_OS_{name}", unreal.FGRecipe)
@@ -1257,7 +1416,7 @@ def main():
     if async_meshes != 0:
         fail(f"Editor.AsyncStaticMeshCompilation is still {async_meshes}")
     info("Static mesh compilation: synchronous")
-    subcategory = make_subcategory()
+    menu = make_menu()
     for mesh_name in sorted(PLACEHOLDER_MESHES):
         make_placeholder_mesh(mesh_name)
     # A mesh no longer in PLACEHOLDER_MESHES would otherwise stay in Content and ship, unused (as SM_OS_Part once did).
@@ -1269,13 +1428,13 @@ def main():
                 fail(f"could not remove the stale mesh {package}")
             info(f"Removed stale mesh {package}")
     recipes = {}
-    icon_descs = {}
     for piece in PIECES:
-        recipes[piece], icon_descs[piece] = make_piece(piece, subcategory)
+        recipes[piece] = make_piece(piece, menu)
     for group, (_, pieces) in SCHEMATICS.items():
-        make_schematic(group, [recipes[p] for p in pieces], icon_descs[pieces[0]])
-    piece_recipes = [make_station_piece(name, subcategory, index, icon_descs["Station"]) for index, name in enumerate(STATION_PIECE_ORDER)]
-    make_schematic(PIECES_SCHEMATIC, piece_recipes, icon_descs["Station"])
+        make_schematic(group, [recipes[p] for p in pieces], icon_texture(pieces[0]))
+    piece_recipes = [make_station_piece(name, menu, index) for index, name in enumerate(STATION_PIECE_ORDER)]
+    make_schematic(PIECES_SCHEMATIC, piece_recipes, icon_texture(STATION_PIECE_ORDER[0]))
+    remove_stale_icons()
     info("CREATE ASSETS DONE")
 
 

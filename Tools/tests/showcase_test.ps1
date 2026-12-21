@@ -87,6 +87,7 @@ if (Test-Path $ConfigsDir) { Copy-Item -LiteralPath $ConfigsDir -Destination $Co
 $configsHash = if (Test-Path $ConfigsDir) { Get-ChildItem $ConfigsDir -Recurse -File | Get-FileHash -Algorithm SHA256 | ForEach-Object { "$($_.Path.Substring($ConfigsDir.Length)) $($_.Hash)" } } else { @() }
 if (Test-Path $T) { 'OpenStations is already installed in GameCopy (left over?); not starting'; exit 1 }
 if (Test-Path $TH) { 'TestHelper is already installed in GameCopy (left over, or another run?); not starting'; exit 1 }
+$serverList = Save-ServerList  # before the launch; put back in the finally block
 $result = 'TIMEOUT'
 try {
   # Inside the try: a failed install is cleaned up by the restore below (neither folder existed before).
@@ -142,6 +143,7 @@ try {
 finally {
   $null = Stop-GameAndWait { Get-Game }
   $ErrorActionPreference = 'Continue'  # from here on, one failed step must not skip the rest of the restore
+  Restore-ServerList $serverList { Get-Game }
   Get-ChildItem $SaveDir -Filter "${Session}*.sav" -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force; "removed test save: $($_.Name)" }
   if (Get-Game) { 'GameCopy still running; NOT removing the mod' }
   elseif (Test-Path $T) { Remove-Item -LiteralPath $T -Recurse -Force; 'removed OpenStations from GameCopy' }

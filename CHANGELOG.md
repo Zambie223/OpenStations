@@ -2,6 +2,24 @@
 
 Changes since the first public release are listed here, newest first.
 
+## 0.1.2 (pre-release)
+
+- New: every build menu entry has its own icon, a picture of the piece itself (they were placeholders, mostly the game's
+  station icon). A small badge tells the freight (crate) and fluid (droplet) versions apart, and an arrow shows where
+  the base sits or its ports face: down for under-track bases and ports below, up for over-track bases and ports above,
+  sideways for the side-port versions.
+- New: Open Stations has its own tab in the build menu, after Transport, with sections for station, freight, fluid and
+  empty bases and for gantries and their pieces.
+- New: the game's quick switch key changes between related pieces: the bases of one kind, the gantries, or the middle
+  spans.
+- Changed: shorter piece names, so they fit in the build menu (for example "Fluid Base (Ports Below)" and "Freight
+  Gantry").
+- Changed: the mod's own icon is now a picture of an over-track and an under-track base side by side.
+- Fixed: the beams of two Station Gantries built back to back now meet without a step. On existing pairs, one of the two
+  towers moves along the deck.
+- Fixed: while a fluid base unloaded a car, a second tank appeared inside the base partway through, while the loader
+  was still carrying the car's tank across.
+
 ## 0.1.1 (pre-release)
 
 - New: conveyor lifts connect to belt ports facing up or down (freight bases with ports above or below, and the

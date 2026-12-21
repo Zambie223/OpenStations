@@ -97,8 +97,9 @@ public:
 	AOSStationPiece* GetParentPiece() const { return mParentPiece; }
 
 	/** Kit set tag for a base kind: OSKit_C for freight/fluid, OSKit_S otherwise; OSKit_K (the narrow catwalk) for a walkway
-	 * on a crane gantry over a freight/fluid base. */
-	static FName KitTagFor(EOSBaseKind Kind, bool bCraneWalkway = false);
+	 * on a crane gantry over a freight/fluid base; OSKit_F for a walkway on a gantry showing the other half (IsFarHalf) over
+	 * a station or empty base. */
+	static FName KitTagFor(EOSBaseKind Kind, bool bCraneWalkway = false, bool bFarHalfWalkway = false);
 
 	/**
 	 * Whether one of this piece's attachment points belongs to its active kit set (untagged points always do). The
@@ -132,6 +133,13 @@ public:
 	/** Gantries, every machine: shows the beam end parts (tagged OSBeamEnd) of the active kit set only while nothing
 	 * continues the beam. Continued = a span on this gantry, or another gantry's tip at ours (see OtherTips). */
 	void UpdateBeamEnd(const TArray<FVector>& OtherTips);
+	/**
+	 * Gantries, every machine: a back-to-back pair of the same lopsided style (the station's) is one vanilla gantry, so one
+	 * of the two shows the other half (mFarHalfMeshes). Which one follows from the way the two face, the same on every
+	 * machine and after a load: nothing is saved or replicated. Others: the gantries nearby.
+	 */
+	void UpdateHalf(const TArray<AOSStationPiece*>& Others);
+	bool IsFarHalf() const { return bFarHalf; }
 	/** Whether the beam end shows now (for tests and logs). */
 	bool IsBeamEndShown() const { return bBeamEndShown; }
 
@@ -157,6 +165,9 @@ protected:
 
 	/** Picks the model for the current base kind (mVariantMeshes, falling back to mDefaultMesh) and the kit set. */
 	void ApplyVariant();
+
+	/** The kit set for the current base kind and gantry. */
+	FName WantedKitTag() const;
 
 	/** Shows the kit components of one set and hides the other's (and turns off its collision). */
 	void ApplyKitSet(FName ActiveTag);
@@ -188,6 +199,10 @@ protected:
 
 	UPROPERTY(EditDefaultsOnly, Category = "Open Stations")
 	TObjectPtr<UStaticMesh> mDefaultMesh;
+
+	/** Kit mesh -> the other half's (see UpdateHalf; set by Tools/create_assets.py). Empty for styles whose halves match. */
+	UPROPERTY(EditDefaultsOnly, Category = "Open Stations")
+	TMap<TObjectPtr<UStaticMesh>, TObjectPtr<UStaticMesh>> mFarHalfMeshes;
 
 	/**
 	 * Clearance boxes (piece space). Copied into the game's mClearanceData when that is empty: Python can't fill
@@ -226,6 +241,7 @@ protected:
 	bool bAppliedOnce = false;
 	FName mAppliedKitTag;
 	bool bBeamEndShown = true;
+	bool bFarHalf = false;
 
 private:
 	/** The actor whose use/look-at calls we forward to (the base), or null. */

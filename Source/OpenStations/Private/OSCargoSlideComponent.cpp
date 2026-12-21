@@ -259,6 +259,13 @@ void UOSCargoSlideComponent::AddTo(AFGBuildableTrainPlatformCargo* Base, EOSCarg
 	Slide->RegisterComponent();
 }
 
+FString UOSCargoSlideComponent::DevVisualState() const
+{
+	auto Drawn = [](const UPrimitiveComponent* Part) { return Part && Part->GetVisibleFlag() && !Part->bHiddenInGame ? 1 : 0; };
+	return FString::Printf(TEXT("box %d copy %d cycling %d tick %.2f"), Drawn(Box), Drawn(CarBody), IsCycling() ? 1 : 0,
+		PrimaryComponentTick.TickInterval);
+}
+
 void UOSCargoSlideComponent::TickComponent(float DeltaTime, ELevelTick TickType, FActorComponentTickFunction* ThisTickFunction)
 {
 	Super::TickComponent(DeltaTime, TickType, ThisTickFunction);
@@ -428,6 +435,12 @@ void UOSCargoSlideComponent::StartCycle(AFGFreightWagon* Wagon, uint8 Status)
 		return;  // nothing to time the slide by
 	}
 	bCycling = true;
+	// Our moving box stands in for the container during the transfer. Vanilla's own platform container (SM_Freight_Cargo)
+	// is shown by its swap timer (mTimeToSwapUnloadVisibility, ~6 s into an unload) and hidden again at the end; with the
+	// loader still carrying the car's container across, that showed a second one in the base (dev138 fluid-unload film;
+	// the fluid box's open front shows it, the freight box hides it). Kept hidden here; crane mode shows it again
+	// (the crane carries that very component). The under-track lift hides it for good (EnsureUnderLoader).
+	LoaderSetHidden(StationCargo.Get(), true);
 	CycleWagon = Wagon;
 	CycleStatus = Status;
 	Elapsed = 0.0;
@@ -622,6 +635,11 @@ void UOSCargoSlideComponent::SetCraneMode(bool bOn)
 			LoaderSetHidden(Part, true);
 		}
 		LoaderSetHidden(Station, false);
+		// The crane's hoist carries the base's own container: vanilla's visibility flag drives it again (StartCycle hid it).
+		if (Kind != EOSCargoLoaderKind::Under)
+		{
+			LoaderSetHidden(StationCargo.Get(), false);
+		}
 	}
 	else if (HasLoader())
 	{

@@ -60,6 +60,7 @@ if (Test-Path $ConfigsDir) { Copy-Item -LiteralPath $ConfigsDir -Destination $Co
 $configsHash = if (Test-Path $ConfigsDir) { Get-ChildItem $ConfigsDir -Recurse -File | Get-FileHash -Algorithm SHA256 | ForEach-Object { "$($_.Path.Substring($ConfigsDir.Length)) $($_.Hash)" } } else { @() }
 if (Test-Path $T) { 'OpenStations is already installed in GameCopy (left over?); not starting'; exit 1 }
 if (Test-Path $TH) { 'TestHelper is already installed in GameCopy (left over, or another run?); not starting'; exit 1 }
+$serverList = Save-ServerList  # before the launch; put back in the finally block
 $result = 'TIMEOUT'
 $crash = 'Fatal error|Assertion failed|Unhandled Exception'
 try {
@@ -112,6 +113,7 @@ try {
 finally {
   $null = Stop-GameAndWait { Get-Game }
   $ErrorActionPreference = 'Continue'
+  Restore-ServerList $serverList { Get-Game }
   Get-ChildItem $SaveDir -File -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "${Session}*.sav" -or $_.Name -eq "$SaveName.sav" } |
     ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force; "removed test save: $($_.Name)" }
   if (Get-Game) { 'GameCopy still running; NOT removing the mod' }

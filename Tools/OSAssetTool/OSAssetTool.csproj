@@ -9,7 +9,7 @@
     <!-- Core parser only. CUE4Parse-Conversion is deliberately not used: it pulls in SixLabors.ImageSharp,
          whose unpatched 3.1.x has high-severity advisories and whose patched 3.2.x needs a paid license key. -->
     <PackageReference Include="CUE4Parse" Version="1.2.2.202611" />
-    <!-- Security pin over the vulnerable transitive 9.0.0 (GHSA-73j8-2gch-69rq), 2026-11-22 -->
+    <!-- Security pin over the vulnerable transitive 9.0.0 (GHSA-73j8-2gch-69rq) -->
     <PackageReference Include="Microsoft.Bcl.Memory" Version="10.0.15" />
   </ItemGroup>
 </Project>

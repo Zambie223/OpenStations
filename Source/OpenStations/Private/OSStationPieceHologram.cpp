@@ -106,7 +106,7 @@ USceneComponent* AOSStationPieceHologram::SetupComponent(USceneComponent* attach
 	// Meshes only: a copied spot light must stay off in the preview.
 	if (Cast<UPrimitiveComponent>(Made) && componentTemplate)
 	{
-		for (const FName Tag : { FName(TEXT("OSKit_S")), FName(TEXT("OSKit_C")), FName(TEXT("OSKit_K")) })
+		for (const FName Tag : { FName(TEXT("OSKit_S")), FName(TEXT("OSKit_C")), FName(TEXT("OSKit_K")), FName(TEXT("OSKit_F")) })
 		{
 			if (componentTemplate->ComponentHasTag(Tag))
 			{
@@ -127,8 +127,9 @@ void AOSStationPieceHologram::PostHologramPlacement(const FHitResult& hitResult,
 	// The base under it: what it snapped to, or that gantry's base. Station-base set when it isn't snapped.
 	AActor* SnapOwner = GetSnappedOwner();
 	const AOSStationPiece* Gantry = Cast<AOSStationPiece>(SnapOwner);
-	// A walkway on a crane gantry: the narrow catwalk (only walkways have that set).
-	const FName Wanted = AOSStationPiece::KitTagFor(AOSStationPiece::GetBaseKind(Gantry ? Gantry->GetBase() : SnapOwner), Gantry && Gantry->CarriesCrane());
+	// A walkway on a crane gantry: the narrow catwalk; on one showing the other half: that half's (only walkways have those).
+	const FName Wanted = AOSStationPiece::KitTagFor(AOSStationPiece::GetBaseKind(Gantry ? Gantry->GetBase() : SnapOwner), Gantry && Gantry->CarriesCrane(),
+		Gantry && Gantry->IsFarHalf());
 	if (Wanted == mShownKitTag)
 	{
 		return;

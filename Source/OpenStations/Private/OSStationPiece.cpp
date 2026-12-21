@@ -62,9 +62,17 @@ namespace
 	const FName OSKitTagS(TEXT("OSKit_S"));
 	const FName OSKitTagC(TEXT("OSKit_C"));
 	const FName OSKitTagK(TEXT("OSKit_K"));
+	const FName OSKitTagF(TEXT("OSKit_F"));
 	bool IsKitPart(const UActorComponent* Component)
 	{
-		return Component->ComponentHasTag(OSKitTagS) || Component->ComponentHasTag(OSKitTagC) || Component->ComponentHasTag(OSKitTagK);
+		return Component->ComponentHasTag(OSKitTagS) || Component->ComponentHasTag(OSKitTagC) || Component->ComponentHasTag(OSKitTagK)
+			|| Component->ComponentHasTag(OSKitTagF);
+	}
+	/** Of two gantries facing each other, the one that shows the other half: facing is the way its tower stands from its
+	 * track (actor +Y), and exactly one of two opposite directions passes. */
+	bool OSTakesFarHalf(const FVector& Facing)
+	{
+		return FMath::Abs(Facing.X) > 0.01 ? Facing.X > 0.0 : Facing.Y > 0.0;
 	}
 	/** A gantry's beam end parts (create_assets.py BEAM_END_TAG). */
 	const FName OSBeamEndTag(TEXT("OSBeamEnd"));
@@ -434,7 +442,7 @@ void AOSStationPiece::ApplyVariant()
 	{
 		mVisualMesh->SetStaticMesh(Mesh);
 	}
-	ApplyKitSet(KitTagFor(Kind, mKind == EOSPieceKind::Walkway && IsValid(mParentPiece) && mParentPiece->CarriesCrane()));
+	ApplyKitSet(WantedKitTag());
 	UpdateLights();
 	if (UOSPieceRegistry* Registry = UOSPieceRegistry::Get(GetWorld()))
 	{
@@ -646,13 +654,66 @@ AOSStationPiece* AOSStationPiece::CompletePair(AFGBuildable* Base, APawn* Builde
 	return Gantry;
 }
 
-FName AOSStationPiece::KitTagFor(const EOSBaseKind Kind, const bool bCraneWalkway)
+void AOSStationPiece::UpdateHalf(const TArray<AOSStationPiece*>& Others)
+{
+	FVector Tip;
+	if (mKind != EOSPieceKind::Gantry || mFarHalfMeshes.Num() == 0 || !GetBeamTip(Tip))
+	{
+		return;
+	}
+	const FVector Facing = GetActorQuat().GetAxisY();
+	const bool bPaired = Others.ContainsByPredicate([&](const AOSStationPiece* Other)
+	{
+		FVector Theirs;
+		return Other && Other != this && Other->GetClass() == GetClass() && Other->GetBeamTip(Theirs)
+			&& FVector::DistSquared(Theirs, Tip) < OSTipsMeet * OSTipsMeet && (Other->GetActorQuat().GetAxisY() | Facing) < -0.9;
+	});
+	bFarHalf = bPaired && OSTakesFarHalf(Facing);
+	TInlineComponentArray<UStaticMeshComponent*> Parts(this);
+	for (UStaticMeshComponent* Part : Parts)
+	{
+		if (!Part || !IsKitPart(Part))
+		{
+			continue;
+		}
+		for (const TPair<TObjectPtr<UStaticMesh>, TObjectPtr<UStaticMesh>>& Halves : mFarHalfMeshes)
+		{
+			const UStaticMesh* Shown = Part->GetStaticMesh();
+			UStaticMesh* Wanted = bFarHalf ? Halves.Value.Get() : Halves.Key.Get();
+			if (Wanted && Shown != Wanted && (Shown == Halves.Key.Get() || Shown == Halves.Value.Get()))
+			{
+				Part->SetStaticMesh(Wanted);   // same vanilla materials; paint (custom primitive data) stays on the component
+			}
+		}
+	}
+	// Its catwalk goes with the tower.
+	if (const UOSPieceRegistry* Registry = UOSPieceRegistry::Get(GetWorld()))
+	{
+		TArray<AOSStationPiece*> ChildPieces;
+		Registry->GetChildrenOf(this, ChildPieces);
+		for (AOSStationPiece* Child : ChildPieces)
+		{
+			if (Child && Child->GetKind() == EOSPieceKind::Walkway)
+			{
+				Child->ApplyKitSet(Child->WantedKitTag());
+			}
+		}
+	}
+}
+
+FName AOSStationPiece::WantedKitTag() const
+{
+	const AOSStationPiece* Gantry = mKind == EOSPieceKind::Walkway && IsValid(mParentPiece) ? mParentPiece.Get() : nullptr;
+	return KitTagFor(GetBaseKind(GetBase()), Gantry && Gantry->CarriesCrane(), Gantry && Gantry->IsFarHalf());
+}
+
+FName AOSStationPiece::KitTagFor(const EOSBaseKind Kind, const bool bCraneWalkway, const bool bFarHalfWalkway)
 {
 	if (Kind == EOSBaseKind::Freight || Kind == EOSBaseKind::Fluid)
 	{
 		return bCraneWalkway ? OSKitTagK : OSKitTagC;
 	}
-	return OSKitTagS;
+	return bFarHalfWalkway ? OSKitTagF : OSKitTagS;
 }
 
 void AOSStationPiece::ApplyKitSet(const FName ActiveTag)

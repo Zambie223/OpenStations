@@ -33,6 +33,60 @@ def near(a, b, tolerance=0.5):
     return abs(a - b) <= tolerance
 
 
+def check_icon(owner, texture, name):
+    """A menu or schematic icon is ours (/OpenStations/Icons/T_OS_Icon_<entry>), not a vanilla placeholder."""
+    want = f"{spec.ICON_DIR}/T_OS_Icon_{name}"
+    got = texture.get_path_name().split(".")[0] if texture else None
+    check(got == want, f"{owner} icon {got}, expected {want}")
+
+
+def menu_place(piece):
+    """(tab, section, quick-switch group) class paths a menu piece's descriptor should have."""
+    section = next(s for s, _, pieces in spec.MENU_SECTIONS if piece in pieces)
+    group = next((g for g, pieces in spec.QUICK_SWITCH.items() if piece in pieces), None)
+    path = lambda name: f"{spec.MENU_DIR}/{name}.{name}_C"
+    return path(spec.MENU_TAB), path(f"SC_OS_{section}"), path(f"QSG_OS_{group}") if group else None
+
+
+def check_menu_place(owner, desc_cdo, piece):
+    want_tab, want_section, want_group = menu_place(piece)
+    name = lambda cls: cls.get_path_name() if cls else None
+    check(name(desc_cdo.get_editor_property("m_category")) == want_tab, f"{owner} tab {name(desc_cdo.get_editor_property('m_category'))}")
+    sections = [name(c) for c in desc_cdo.get_editor_property("m_sub_categories")]
+    check(sections == [want_section], f"{owner} sections {sections}, expected [{want_section}]")
+    check(name(desc_cdo.get_editor_property("m_quick_switch_group")) == want_group, f"{owner} quick switch {name(desc_cdo.get_editor_property('m_quick_switch_group'))}, expected {want_group}")
+
+
+def verify_menu():
+    """The tab (after Transport, with our glyph), every menu piece in exactly one section, the sections in order."""
+    tab = load_class(f"{spec.MENU_DIR}/{spec.MENU_TAB}.{spec.MENU_TAB}_C")
+    if tab:
+        cdo = unreal.get_default_object(tab)
+        vehicles = unreal.get_default_object(load_class(spec.BC_VEHICLES))
+        check(cdo.get_editor_property("m_menu_priority") > vehicles.get_editor_property("m_menu_priority"), f"{spec.MENU_TAB} sorts before Transport")
+        icon = cdo.get_editor_property("m_category_icon").get_editor_property("resource_object")
+        check(icon is not None and icon.get_path_name().split(".")[0] == f"{spec.ICON_DIR}/T_OS_{spec.MENU_TAB_ICON}", f"{spec.MENU_TAB} icon {icon}")
+    check(not unreal.EditorAssetLibrary.does_asset_exist(spec.OLD_SUBCATEGORY), f"{spec.OLD_SUBCATEGORY} still exists")
+    placed = [p for _, _, pieces in spec.MENU_SECTIONS for p in pieces]
+    menu_pieces = [p for p in spec.PIECES if p not in spec.LAYOUT_ONLY] + list(spec.STATION_PIECE_ORDER)
+    check(sorted(placed) == sorted(menu_pieces), f"menu sections hold {sorted(placed)}, expected {sorted(menu_pieces)}")
+    for index, (suffix, title, _) in enumerate(spec.MENU_SECTIONS):
+        section = load_class(f"{spec.MENU_DIR}/SC_OS_{suffix}.SC_OS_{suffix}_C")
+        if section:
+            cdo = unreal.get_default_object(section)
+            check(str(cdo.get_editor_property("m_display_name")) == title and cdo.get_editor_property("m_menu_priority") == float(index),
+                  f"SC_OS_{suffix} title/order")
+
+
+def verify_icons():
+    """Exactly one texture per menu entry in the Icons folder: a stale one would ship unused."""
+    want = sorted({spec.icon_name(p) for p in spec.PIECES} | set(spec.STATION_PIECE_ORDER))
+    got = sorted(a.split(".")[0].rsplit("/", 1)[-1][len("T_OS_Icon_"):]
+                 for a in unreal.EditorAssetLibrary.list_assets(spec.ICON_DIR, recursive=False)
+                 if a.split(".")[0].rsplit("/", 1)[-1].startswith("T_OS_Icon_"))
+    check(got == want, f"icon textures {got}, expected {want}")
+
+
 def verify_piece(piece):
     vanilla_build, _, vanilla_recipe, display, _, cargo, _ = spec.PIECES[piece]
     base = f"{spec.ROOT}/Buildable/Base"
@@ -44,7 +98,8 @@ def verify_piece(piece):
         check(not unreal.EditorAssetLibrary.does_asset_exist(f"{base}/Recipe_OS_{piece}"), f"Recipe_OS_{piece} should not exist")
         if desc:
             desc_cdo = unreal.get_default_object(desc)
-            check(desc_cdo.get_editor_property("m_category") is None and not list(desc_cdo.get_editor_property("m_sub_categories")),
+            check(desc_cdo.get_editor_property("m_category") is None and not list(desc_cdo.get_editor_property("m_sub_categories"))
+                  and desc_cdo.get_editor_property("m_quick_switch_group") is None,
                   f"Desc_OS_{piece} has a menu category")
     recipe = None if layout_only else load_class(f"{base}/Recipe_OS_{piece}.Recipe_OS_{piece}_C")
     if not (build and desc and (recipe or layout_only)):
@@ -55,7 +110,10 @@ def verify_piece(piece):
     check(str(build_cdo.get_editor_property("m_display_name")) == display, f"Build_OS_{piece} display name")
     desc_cdo = unreal.get_default_object(desc)
     check(desc_cdo.get_editor_property("m_buildable_class") == build, f"Desc_OS_{piece} buildable class")
-    check(desc_cdo.get_editor_property("m_small_icon") is not None, f"Desc_OS_{piece} has no icon")
+    if not layout_only:
+        check_menu_place(f"Desc_OS_{piece}", desc_cdo, piece)
+    check_icon(f"Desc_OS_{piece} small", desc_cdo.get_editor_property("m_small_icon"), spec.icon_name(piece))
+    check_icon(f"Desc_OS_{piece} big", desc_cdo.get_editor_property("m_persistent_big_icon"), spec.icon_name(piece))
     if cargo:
         blueprint = unreal.load_asset(f"{base}/Build_OS_{piece}")
         verify_cargo_ports(piece, cargo, blueprint)
@@ -117,6 +175,9 @@ def verify_schematics():
             got = sorted(r.get_name() for r in unlocks[0].get_editor_property("m_recipes"))
             want = sorted(f"Recipe_OS_{p}_C" for p in pieces)
             check(got == want, f"Schematic_OS_{group} unlocks {got}, expected {want}")
+        icon = spec.icon_name(pieces[0])
+        check_icon(f"Schematic_OS_{group} small", cdo.get_editor_property("m_small_schematic_icon"), icon)
+        check_icon(f"Schematic_OS_{group}", cdo.get_editor_property("m_schematic_icon").get_editor_property("resource_object"), icon)
 
 
 def verify_station_piece(name):
@@ -124,6 +185,12 @@ def verify_station_piece(name):
     directory = f"{spec.ROOT}/Buildable/Pieces"
     build = load_class(f"{directory}/Build_OS_{name}.Build_OS_{name}_C")
     recipe = load_class(f"{directory}/Recipe_OS_{name}.Recipe_OS_{name}_C")
+    desc = load_class(f"{directory}/Desc_OS_{name}.Desc_OS_{name}_C")
+    if desc:
+        desc_cdo = unreal.get_default_object(desc)
+        check_icon(f"Desc_OS_{name} small", desc_cdo.get_editor_property("m_small_icon"), name)
+        check_menu_place(f"Desc_OS_{name}", desc_cdo, name)
+        check_icon(f"Desc_OS_{name} big", desc_cdo.get_editor_property("m_persistent_big_icon"), name)
     if not (build and recipe):
         return
     check(unreal.MathLibrary.class_is_child_of(build, load_class(spec.PIECE_CLASS)), f"Build_OS_{name} is not an OSStationPiece")
@@ -131,7 +198,9 @@ def verify_station_piece(name):
     check(cdo.get_editor_property("m_kind") == getattr(unreal.OSPieceKind, kind), f"Build_OS_{name} kind")
     check(cdo.get_editor_property("m_carries_crane") == (name in spec.CRANE_GANTRIES), f"Build_OS_{name} crane flag")
     blueprint = unreal.load_asset(f"{directory}/Build_OS_{name}")
-    # Every kit part, with its set's tag; the cargo set (C) starts hidden.
+    halves = {a.get_path_name().split(".")[0]: b.get_path_name().split(".")[0] for a, b in cdo.get_editor_property("m_far_half_meshes").items()}
+    check(halves == spec.far_half_meshes(name), f"Build_OS_{name} other-half meshes {halves}, expected {spec.far_half_meshes(name)}")
+    # Every kit part, with its set's tag; only the station-base set (S) and untagged parts start shown.
     for part_name, (mesh_path, location, _, _, kit, extra_tags) in zip(spec.kit_component_names(name), spec.kit_for(name)):
         _, part = spec.find_subobject(blueprint, part_name)
         check(part is not None and part.get_editor_property("static_mesh") is not None, f"Build_OS_{name} lacks kit part {part_name}")
@@ -143,7 +212,7 @@ def verify_station_piece(name):
         check(near(loc.x, location[0]) and near(loc.y, location[1]) and near(loc.z, location[2]), f"Build_OS_{name}.{part_name} location {loc}")
         tags = [str(t) for t in part.get_editor_property("component_tags")]
         check(tags == ([spec.KIT_TAG[kit]] if kit else []) + extra_tags, f"Build_OS_{name}.{part_name} tags {tags}")
-        check(part.get_editor_property("visible") == (kit not in ("C", "K")), f"Build_OS_{name}.{part_name} visibility")
+        check(part.get_editor_property("visible") == (kit in (None, "S")), f"Build_OS_{name}.{part_name} visibility")
     # Ladders (walkways): the vanilla ladder class, placed per set, tagged; only the station-base set's starts active.
     for ladder_name, location, yaw, _, kit in spec.ladders_for(name):
         _, ladder = spec.find_subobject(blueprint, ladder_name)
@@ -333,6 +402,8 @@ for station_piece in spec.STATION_PIECE_ORDER:
 verify_base_slots()
 verify_placeholder_meshes()
 verify_schematics()
+verify_icons()
+verify_menu()
 if problems:
     unreal.log_error(f"{TAG} VERIFY FAIL: {len(problems)} problem(s)")
 else:

@@ -79,3 +79,34 @@ function Stop-GameAndWait([scriptblock]$GetGame, [int]$TimeoutSeconds = 90) {
   Start-Sleep -Seconds 2  # file handles (mod DLLs, configs) released after the process is gone
   return $true
 }
+
+# The REAL server list: every GameCopy shares the user's save folder, and a game that can't read the list (another game
+# version) writes an empty one over it when it exits normally. Copied aside before the launch (Save-ServerList), put back
+# byte for byte once the game has exited (Restore-ServerList, in the finally block). Shared rule, KNOWLEDGEBASE.md.
+$OSTestServerListAside = 'M:\Satismod\BuildTemp\openstations-tests\serverlist-aside'
+function Save-ServerList {
+  $root = Join-Path $env:LOCALAPPDATA 'FactoryGame\Saved\SaveGames'
+  $file = Join-Path $root 'ServerManager_V2.sav'
+  if (-not (Test-Path -LiteralPath $file)) {
+    $file = Get-ChildItem $root -Recurse -Filter 'ServerManager_V2.sav' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+  }
+  if (-not $file) { Write-Host 'server list: none found, nothing to guard'; return $null }
+  New-Item -ItemType Directory -Force $OSTestServerListAside | Out-Null
+  $aside = Join-Path $OSTestServerListAside ('ServerManager_V2.sav.' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+  Copy-Item -LiteralPath $file -Destination $aside -Force -ErrorAction Stop
+  $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
+  if ((Get-FileHash -LiteralPath $aside -Algorithm SHA256).Hash -ne $hash) { throw "server list copy differs from the original: $aside" }
+  Write-Host "server list copied aside ($((Get-Item -LiteralPath $file).Length) B)"
+  [pscustomobject]@{ File = $file; Aside = $aside; Hash = $hash; Length = (Get-Item -LiteralPath $file).Length }
+}
+function Restore-ServerList($Saved, [scriptblock]$GetGame) {
+  if (-not $Saved) { return }
+  if (& $GetGame) { "!!! the game is still running: server list NOT checked; compare $($Saved.File) with $($Saved.Aside)"; return }
+  $now = if (Test-Path -LiteralPath $Saved.File) { (Get-FileHash -LiteralPath $Saved.File -Algorithm SHA256).Hash } else { $null }
+  if ($now -eq $Saved.Hash) { Remove-Item -LiteralPath $Saved.Aside -Force; 'server list unchanged'; return }
+  $was = if ($now) { "$((Get-Item -LiteralPath $Saved.File).Length) B" } else { 'missing' }
+  Copy-Item -LiteralPath $Saved.Aside -Destination $Saved.File -Force
+  if ((Get-FileHash -LiteralPath $Saved.File -Algorithm SHA256).Hash -eq $Saved.Hash) {
+    "SERVER LIST RESTORED: the game changed it ($($Saved.Length) B -> $was); put back byte-identical (copy kept: $($Saved.Aside))"
+  } else { "!!! SERVER LIST COULD NOT BE RESTORED: copy it back by hand from $($Saved.Aside)" }
+}

@@ -95,6 +95,9 @@ public:
 
 	/** Dev builds: called when a slide starts (bOut: toward the car), for the showcase's mid-slide screenshots. */
 	static TFunction<void(UOSCargoSlideComponent* Slide, bool bOut)> DevOnSlideStart;
+	/** Dev builds: what this slide draws right now (moving box, car copy body; 1 = drawn) and whether it is cycling, for
+	 * the per-frame docking log. */
+	FString DevVisualState() const;
 
 private:
 	void StartCycle(AFGFreightWagon* Wagon, uint8 Status);

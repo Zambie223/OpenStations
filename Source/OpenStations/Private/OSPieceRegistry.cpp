@@ -91,18 +91,22 @@ void UOSPieceRegistry::RefreshBeamEnds()
 		}
 	}
 	TArray<FVector> Others;
+	TArray<AOSStationPiece*> Nearby;
 	for (int32 Index = 0; Index < Gantries.Num(); ++Index)
 	{
 		// Only the tips near this one matter; the list is short per gantry (pairs meet at one point).
 		Others.Reset();
+		Nearby.Reset();
 		for (int32 Other = 0; Other < Tips.Num(); ++Other)
 		{
 			if (Other != Index && FVector::DistSquared(Tips[Other], Tips[Index]) < 1000.0 * 1000.0)
 			{
 				Others.Add(Tips[Other]);
+				Nearby.Add(Gantries[Other]);
 			}
 		}
 		Gantries[Index]->UpdateBeamEnd(Others);
+		Gantries[Index]->UpdateHalf(Nearby);
 	}
 }
 

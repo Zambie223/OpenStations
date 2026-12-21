@@ -77,6 +77,17 @@ cleanup() {
   [ "$TARGET" = linux ] && wsl_run "pkill -f 'FactoryServer-Linu[x]'" >/dev/null
   kill_client
   sleep 20
+  if [ -n "$SERVERLIST_ASIDE" ]; then
+    if powershell.exe -NoProfile -Command "Get-Process FactoryGameSteam*, CrashReportClient* -ErrorAction SilentlyContinue | Where-Object { \$_.Path -like '$GAMECOPY_WIN*' }" | grep -q .; then
+      echo "!! the client is still running: server list NOT checked; compare $SERVERLIST with $SERVERLIST_ASIDE"
+    elif cmp -s "$SERVERLIST_ASIDE" "$SERVERLIST"; then
+      rm -f "$SERVERLIST_ASIDE"; echo "server list unchanged"
+    elif cp "$SERVERLIST_ASIDE" "$SERVERLIST" && cmp -s "$SERVERLIST_ASIDE" "$SERVERLIST"; then
+      echo "SERVER LIST RESTORED: the client changed it; put back byte-identical (copy kept: $SERVERLIST_ASIDE)"
+    else
+      echo "!! SERVER LIST COULD NOT BE RESTORED: copy it back by hand from $SERVERLIST_ASIDE"
+    fi
+  fi
   echo "== server save folder: removing only files this test added"
   touch "$OUT/saves_before.txt"
   if [ "$TARGET" = linux ]; then
@@ -111,6 +122,19 @@ cleanup() {
   CLIENT_MODS_AFTER="$(ls "$GAMECOPY/FactoryGame/Mods" | tr '\n' ' ')"
   echo "== GameCopy mods now: $CLIENT_MODS_AFTER$([ "$CLIENT_MODS_AFTER" = "$CLIENT_MODS_BEFORE" ] && echo '(same as before)' || echo "(DIFFERS! before: $CLIENT_MODS_BEFORE)")"
 }
+# The REAL server list (every GameCopy shares the user's save folder; see Save-ServerList in ostest_common.ps1): copied
+# aside here, put back byte for byte by the cleanup once the client has exited.
+SERVERLIST="$(cygpath -u "$LOCALAPPDATA")/FactoryGame/Saved/SaveGames/ServerManager_V2.sav"
+[ -f "$SERVERLIST" ] || SERVERLIST="$(find "$(dirname "$SERVERLIST")" -name ServerManager_V2.sav -print -quit 2>/dev/null)"
+SERVERLIST_ASIDE=""
+if [ -n "$SERVERLIST" ] && [ -f "$SERVERLIST" ]; then
+  SERVERLIST_ASIDE="/m/Satismod/BuildTemp/openstations-tests/serverlist-aside/ServerManager_V2.sav.$(date +%Y%m%d-%H%M%S)"
+  { mkdir -p "$(dirname "$SERVERLIST_ASIDE")" && cp -p "$SERVERLIST" "$SERVERLIST_ASIDE" && cmp -s "$SERVERLIST" "$SERVERLIST_ASIDE"; } ||
+    { echo "!! could not copy the server list aside; not starting"; exit 1; }
+  echo "server list copied aside ($(stat -c %s "$SERVERLIST") B)"
+else
+  echo "server list: none found, nothing to guard"
+fi
 LINUX_ENGINE_INI=/m/Satismod/PatchCheck/DS-new-linux/FactoryGame/Saved/Config/LinuxServer/Engine.ini
 rm -f "$OUT/Engine.ini.linux.bak"
 trap cleanup EXIT

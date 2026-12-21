@@ -161,6 +161,14 @@ namespace
 		return Part;
 	}
 
+	/** A part of the vanilla gantry's +Y half, not turned: the half that continues a Turned one (see FarGantryRecipe). */
+	FSlicePart Unturned(const int32 Source, TArray<FSliceCut> Cuts, TArray<FSliceBox> Excludes, const FVector3f Shift, const float ScaleX)
+	{
+		FSlicePart Part = Turned(Source, MoveTemp(Cuts), MoveTemp(Excludes), Shift, ScaleX);
+		Part.bTurn = false;
+		return Part;
+	}
+
 	FSliceRecipe GantryRecipe(const TCHAR* Name, const EStyle Style, const bool bCargo)
 	{
 		FSliceRecipe Recipe;
@@ -207,6 +215,40 @@ namespace
 			Recipe.OwnBoxes.Add(MakeBox(-190.f, 190.f, -60.f, 60.f, Floor, 1700.f + ShiftZ));
 			Recipe.OwnBoxes.Add(MakeBox(-225.f, 225.f, Reach, 110.f, 1700.f + ShiftZ, 2005.f + ShiftZ));
 		}
+		return Recipe;
+	}
+
+	/**
+	 * The station gantry's other half, for one gantry of a back-to-back pair (AOSStationPiece::UpdateHalf). The station's
+	 * roof is lopsided along the track (awning and raised box), so two copies of one half, turned against each other, met
+	 * 25 cm apart on average and over 1 m at worst. Vanilla's +Y half, not turned, continues the turned -Y half: the two
+	 * are one mesh (about 1 cm apart at the join, on every mix of base kinds). Its tower
+	 * stands as far to the other side of the middle (X -24..567, not -567..24). On cargo bases only what is above the
+	 * column changes: the column is centred there already. What a gantry leaves out is the same in both halves (measured),
+	 * mirrored in Y.
+	 */
+	FSliceRecipe FarGantryRecipe(const TCHAR* Name, const bool bCargo)
+	{
+		FSliceRecipe Recipe = GantryRecipe(Name, EStyle::Station, bCargo);
+		const float Tip = bCargo ? CutTipC : CutTipS;
+		const float ShiftZ = bCargo ? -KitZC : 0.f;
+		TArray<FSliceBox> Excludes = GantryExcludes(EStyle::Station);
+		for (FSliceBox& Box : Excludes)
+		{
+			Box = MakeBox(Box.Min.X, Box.Max.X, -Box.Max.Y, -Box.Min.Y, Box.Min.Z, Box.Max.Z);
+		}
+		TArray<FSliceCut> Cuts = { { 1, true, -Tip } };
+		if (bCargo)
+		{
+			Cuts.Add({ 2, true, 1300.f });
+		}
+		else
+		{
+			Recipe.OwnBoxes[0] = MakeBox(-Recipe.OwnBoxes[0].Max.X, -Recipe.OwnBoxes[0].Min.X, Recipe.OwnBoxes[0].Min.Y, Recipe.OwnBoxes[0].Max.Y,
+				Recipe.OwnBoxes[0].Min.Z, Recipe.OwnBoxes[0].Max.Z);   // the tower
+		}
+		// The last part is the one above the column (cargo) or the whole gantry.
+		Recipe.Parts.Last() = Unturned(SrcStation, MoveTemp(Cuts), MoveTemp(Excludes), FVector3f(StationCentreX, -TowerY, ShiftZ), StationFitX);
 		return Recipe;
 	}
 
@@ -309,6 +351,21 @@ namespace
 		return Recipe;
 	}
 
+	/** The catwalk of the station gantry's other half (FarGantryRecipe): vanilla's +Y one, not turned, so Walkway_S mirrored
+	 * along the track. Its ladder and hatch are at X +410, against that half's tower. */
+	FSliceRecipe FarWalkwayRecipe(const TCHAR* Name)
+	{
+		FSliceRecipe Recipe = WalkwayRecipe(Name, false);
+		Recipe.Parts.Reset();
+		Recipe.Parts.Add(Unturned(SrcStation, { { 1, true, 780.f }, { 1, false, 1290.f }, { 2, true, 300.f }, { 2, false, 1450.f } }, {},
+			FVector3f(0.f, 372.f - TowerY, 0.f), 1.f));
+		for (FSliceBox& Box : Recipe.OwnBoxes)
+		{
+			Box = MakeBox(-Box.Max.X, -Box.Min.X, Box.Min.Y, Box.Max.Y, Box.Min.Z, Box.Max.Z);
+		}
+		return Recipe;
+	}
+
 	/** Narrow catwalk for a walkway on a crane gantry, whose crane runs through Walkway_C's front (base Y 543..1007, up to
 	 * 1012): the catwalk's track-side 3.2 m (its railing and floor; vanilla Y -1131..-811) moved 4.65 m out, to base Y
 	 * 995..1315 around the tower, and the back railing (with the gap over the ladder from the ground). Same pivot and
@@ -400,6 +457,8 @@ namespace
 				CargoOuterWall(1290.f, { { -396.f, -200.f }, { 208.f, 404.f } }, { 59.f, 250.f, 464.f, 655.f }));
 			Out.Add(GantryRecipe(TEXT("Gantry_Station_S"), EStyle::Station, false));
 			Out.Add(GantryRecipe(TEXT("Gantry_Station_C"), EStyle::Station, true));
+			Out.Add(FarGantryRecipe(TEXT("Gantry_Station_S_Far"), false));
+			Out.Add(FarGantryRecipe(TEXT("Gantry_Station_C_Far"), true));
 			Out.Add(GantryRecipe(TEXT("Gantry_Freight_S"), EStyle::Freight, false));
 			Out.Add(GantryRecipe(TEXT("Gantry_Freight_C"), EStyle::Freight, true));
 			Out.Add(GantryRecipe(TEXT("Gantry_Fluid_S"), EStyle::Fluid, false));
@@ -412,6 +471,7 @@ namespace
 			Out.Add(CapRecipe(TEXT("BeamEnd_Fluid"), EStyle::Fluid));
 			Out.Add(WalkwayRecipe(TEXT("Walkway_S"), false));
 			Out.Add(WalkwayRecipe(TEXT("Walkway_C"), true));
+			Out.Add(FarWalkwayRecipe(TEXT("Walkway_F")));
 			Out.Add(CraneWalkwayRecipe(TEXT("Walkway_K")));
 			Out.Add(NameSignRecipe(TEXT("NameSign")));
 			return Out;

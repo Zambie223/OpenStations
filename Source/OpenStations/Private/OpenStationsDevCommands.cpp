@@ -39,6 +39,16 @@
 #include "Components/CapsuleComponent.h"
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Components/StaticMeshComponent.h"
+#include "Components/DirectionalLightComponent.h"
+#include "Components/SceneCaptureComponent2D.h"
+#include "Engine/SceneCapture2D.h"
+#include "Engine/TextureRenderTarget2D.h"
+#include "TextureResource.h"
+#include "HAL/FileManager.h"
+#include "UObject/StrongObjectPtr.h"
+#include "AbstractInstanceInterface.h"
+#include "AbstractInstanceManager.h"
+#include "InstanceData.h"
 #include "Engine/OverlapResult.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshActor.h"
@@ -66,6 +76,11 @@
 #include "Buildables/FGBuildablePipeReservoir.h"
 #include "Buildables/FGBuildableStorage.h"
 #include "FGRecipe.h"
+#include "FGBlueprintFunctionLibrary.h"
+#include "FGBuildCategory.h"
+#include "FGQuickSwitchGroup.h"
+#include "Engine/LocalPlayer.h"
+#include "Subsystems/LocalPlayerSubsystem.h"
 #include "FGRecipeManager.h"
 #include "FGSchematic.h"
 #include "FGSchematicManager.h"
@@ -1077,6 +1092,62 @@ namespace
 		const FString& Prefix, float Settle);
 
 	/**
+	 * HALVES: in every back-to-back pair of station gantries (beam tips together) exactly one shows the vanilla gantry's
+	 * other half, no other gantry does, and a walkway has that half's catwalk exactly when its gantry shows it (on
+	 * station/empty bases).
+	 */
+	void OSDevReportHalves(UWorld* World)
+	{
+		TArray<AOSStationPiece*> All;
+		if (const UOSPieceRegistry* Registry = UOSPieceRegistry::Get(World))
+		{
+			Registry->GetAll(All);
+		}
+		int32 Pairs = 0;
+		for (int32 Index = 0; Index < All.Num(); ++Index)
+		{
+			const AOSStationPiece* Piece = All[Index];
+			if (!Piece)
+			{
+				continue;
+			}
+			if (const AOSStationPiece* Gantry = Piece->GetParentPiece(); Gantry && Piece->GetKind() == EOSPieceKind::Walkway)
+			{
+				const EOSBaseKind Kind = AOSStationPiece::GetBaseKind(Piece->GetBase());
+				const bool bCargo = Kind == EOSBaseKind::Freight || Kind == EOSBaseKind::Fluid;
+				const bool bFarCatwalk = Piece->GetAppliedKitTag() == FName(TEXT("OSKit_F"));
+				OSDevReport(*GLog, FString::Printf(TEXT("HALVES walkway %s %s: kit %s, gantry other half %d, cargo base %d"), *Piece->GetName(),
+					bFarCatwalk == (Gantry->IsFarHalf() && !bCargo) ? TEXT("PASS") : TEXT("FAIL"), *Piece->GetAppliedKitTag().ToString(), Gantry->IsFarHalf(), bCargo));
+			}
+			FVector Tip;
+			if (!Piece->GetBeamTip(Tip))
+			{
+				continue;
+			}
+			const AOSStationPiece* Mate = nullptr;
+			for (const AOSStationPiece* Other : All)
+			{
+				FVector Theirs;
+				if (Other && Other != Piece && Other->GetClass() == Piece->GetClass() && Other->GetBeamTip(Theirs) && FVector::Dist(Tip, Theirs) < 100.0)
+				{
+					Mate = Other;
+				}
+			}
+			const bool bStation = Piece->GetClass()->GetName().StartsWith(TEXT("Build_OS_Gantry_Station"));
+			const bool bWantOne = bStation && Mate;
+			if (bWantOne ? All.Find(const_cast<AOSStationPiece*>(Mate)) < Index : !Piece->IsFarHalf())
+			{
+				continue;   // the pair was reported with its first gantry; a lone one that shows its own half is as it should be
+			}
+			Pairs += bWantOne ? 1 : 0;
+			OSDevReport(*GLog, FString::Printf(TEXT("HALVES %s %s: %s other half %d, mate %s other half %d"), *Piece->GetName(),
+				bWantOne && Piece->IsFarHalf() != Mate->IsFarHalf() ? TEXT("PASS") : TEXT("FAIL"), bWantOne ? TEXT("pair,") : TEXT("no pair, but"),
+				Piece->IsFarHalf(), *GetNameSafe(Mate), Mate ? Mate->IsFarHalf() : -1));
+		}
+		OSDevReport(*GLog, FString::Printf(TEXT("HALVES DONE: %d station pair(s)"), Pairs));
+	}
+
+	/**
 	 * LADDER: the player climbs Piece's tallest active ladder the way a player does: stands at its foot facing it and pushes
 	 * forward for Seconds, looking up. Passes when vanilla's ladder took the player (CMM_Ladder) and they rose MinRise.
 	 */
@@ -1636,6 +1707,9 @@ namespace
 		}, [Mirrored](AFGBuildable* Built) { *Mirrored = Built; });
 		CheckPair(TEXT("base built behind a gantry"), [Mirrored]() { return *Mirrored; }, TEXT("Build_OS_Gantry_Station_C"));
 		Shot(bPair, { ChainAt });
+		// The station roof where the pair's two halves meet (base Y -400): close, from above; then the whole pair from its end.
+		Shot(bPair, { ChainAt + FVector(0.0, -400.0, 1900.0), FVector(-1150.0, -650.0, 800.0) });
+		Shot(bPair, { ChainAt + FVector(0.0, -400.0, 1200.0), FVector(-3300.0, -500.0, 500.0) });
 		// Same-handed back to back: a plain station aimed at chain B's station's deck goes 8 m
 		// behind its track, turned around. Then a gantry on chain B's station: the mod adds the matching one behind.
 		TSharedRef<AFGBuildable*> Behind = MakeShared<AFGBuildable*>(nullptr);
@@ -1757,6 +1831,7 @@ namespace
 					OSDevReport(*GLog, FString::Printf(TEXT("BEAMEND %s %s: shown %d, expected %d"), *GetNameSafe(Gantry),
 						Gantry && Gantry->IsBeamEndShown() == Want.Value ? TEXT("PASS") : TEXT("FAIL"), Gantry ? Gantry->IsBeamEndShown() : -1, Want.Value));
 				}
+				OSDevReportHalves(World);
 				Next();
 			}), 1.0f, false);
 		});
@@ -2602,7 +2677,7 @@ namespace
 			++Pieces;
 			Linked += Piece->GetBase() ? 1 : 0;
 			KitC += Piece->GetAppliedKitTag() == FName(TEXT("OSKit_C")) ? 1 : 0;
-			KitS += Piece->GetAppliedKitTag() == FName(TEXT("OSKit_S")) ? 1 : 0;
+			KitS += Piece->GetAppliedKitTag() == FName(TEXT("OSKit_S")) || Piece->GetAppliedKitTag() == FName(TEXT("OSKit_F")) ? 1 : 0;
 			KitK += Piece->GetAppliedKitTag() == FName(TEXT("OSKit_K")) ? 1 : 0;
 		}
 		int32 Bases = 0, Loading = 0, Unloading = 0, LockWrong = 0;
@@ -3027,6 +3102,12 @@ namespace
 		float RateBefore = 0.0f;
 		FDelegateHandle Ticked;
 		double Started = 0.0;
+		/** The player, whose tick is paused while recording (see OSDevFilmRecord). */
+		TWeakObjectPtr<AActor> Player;
+		bool bPlayerTickedBefore = true;
+		/** Captured frames to throw away first: clearing the outline rebuilds those components' render state, and a rebuilt
+		 * component is drawn a frame late. */
+		int32 Skip = 0;
 	};
 
 	/**
@@ -3052,10 +3133,53 @@ namespace
 		});
 		GEngine->bUseFixedFrameRate = true;
 		GEngine->FixedFrameRate = OSDevFilmRate;
+		// The player's use trace follows the view target (the film camera), so whatever the camera points at gets the
+		// look-at outline, and when that thing stops being usable (a car docking) the game's HideOutline rebuilds its
+		// render state and it's drawn a frame late (dev140: the "container blink" at the unload start was exactly this,
+		// AFGCharacterPlayer::Tick -> UpdateBestUsableActor -> StopIsLookedAt -> HideOutline). The player stands idle
+		// while filming: its tick is paused for the clip, so no use trace, no outline, no blink.
+		if (APlayerController* Controller = World->GetFirstPlayerController(); Controller && Controller->GetPawn())
+		{
+			Clip->Player = Controller->GetPawn();
+			Clip->bPlayerTickedBefore = Controller->GetPawn()->IsActorTickEnabled();
+			Controller->GetPawn()->SetActorTickEnabled(false);
+		}
+		OSDevHideOutlines(World);
+		// The look-at outline itself is custom depth on the looked-at actor's components (set by the useable's
+		// StartIsLookedAt through UFGBlueprintFunctionLibrary::ShowOutline); with the player paused nothing would take it
+		// off, so it's cleared here with the game's own HideOutline, and the frames its rebuild affects are skipped.
+		int32 Cleared = 0;
+		for (TActorIterator<AActor> It(World); It; ++It)
+		{
+			if (!It->IsA<AFGRailroadVehicle>() && !(It->IsA<AFGBuildable>() && OpenStations::IsOurs(Cast<AFGBuildable>(*It))))
+			{
+				continue;
+			}
+			TArray<UPrimitiveComponent*> Parts;
+			It->GetComponents(Parts);
+			for (UPrimitiveComponent* Part : Parts)
+			{
+				if (Part->bRenderCustomDepth)
+				{
+					UFGBlueprintFunctionLibrary::HideOutline(Part);
+					++Cleared;
+				}
+			}
+		}
+		Clip->Skip = Cleared > 0 ? 2 : 0;
+		if (Cleared > 0)
+		{
+			UE_LOG(LogOpenStations, Log, TEXT("[Dev] FILM %s: cleared the look-at outline on %d component(s)"), *FPaths::GetCleanFilename(Directory), Cleared);
+		}
 		Clip->Captured = UGameViewportClient::OnScreenshotCaptured().AddLambda([Clip](int32 Width, int32 Height, const TArray<FColor>& Colors)
 		{
 			if (Clip->Saved + Clip->Failed >= Clip->Wanted)
 			{
+				return;
+			}
+			if (Clip->Skip > 0)
+			{
+				--Clip->Skip;
 				return;
 			}
 			IImageWrapperModule* Module = FModuleManager::LoadModulePtr<IImageWrapperModule>(TEXT("ImageWrapper"));
@@ -3063,6 +3187,9 @@ namespace
 			const FString File = FPaths::Combine(Clip->Directory, FString::Printf(TEXT("frame_%04d.jpg"), Clip->Saved));
 			const bool bSaved = Image && Image->SetRaw(Colors.GetData(), int64(Colors.Num()) * sizeof(FColor), Width, Height, ERGBFormat::BGRA, 8)
 				&& FFileHelper::SaveArrayToFile(Image->GetCompressed(92), *File);
+			// Which game frame each film frame is (matches the DOCKFRAME lines' f<frame>).
+			UE_LOG(LogOpenStations, Log, TEXT("[Dev] FILMFRAME %s/frame_%04d = f%llu"), *FPaths::GetCleanFilename(Clip->Directory), Clip->Saved,
+				static_cast<unsigned long long>(GFrameCounter));
 			++(bSaved ? Clip->Saved : Clip->Failed);
 		});
 		FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([WeakWorld = TWeakObjectPtr<UWorld>(World), Clip, Done](float)
@@ -3080,6 +3207,10 @@ namespace
 			FWorldDelegates::OnWorldPostActorTick.Remove(Clip->Ticked);
 			GEngine->bUseFixedFrameRate = Clip->bFixedBefore;
 			GEngine->FixedFrameRate = Clip->RateBefore;
+			if (AActor* Player = Clip->Player.Get())
+			{
+				Player->SetActorTickEnabled(Clip->bPlayerTickedBefore);
+			}
 			OSDevReport(*GLog, FString::Printf(TEXT("FILM %s %s: %d of %d frames (%d failed) in %.0f s"), *FPaths::GetCleanFilename(Clip->Directory),
 				Clip->Saved == Clip->Wanted ? TEXT("PASS") : TEXT("FAIL"), Clip->Saved, Clip->Wanted, Clip->Failed, FPlatformTime::Seconds() - Clip->Started));
 			if (Here)
@@ -3877,6 +4008,1089 @@ namespace
 			};
 			OSDevRunPlan(World, Plan);
 		}), 3.0f, false);
+	}
+
+	// ---- Build menu icons (-OpenStationsDevIcons): each menu piece built on its own, then pictures of just that piece ----
+	//
+	// The shipped icons are made from these pictures. A scene capture draws only the subject: its own components, plus the
+	// shared instance components that draw its lightweight instances, with every other actor's instances on those hidden
+	// for the capture. The sun is turned to light the subject from behind the camera, exposure is measured once on the first
+	// subject, and each picture is rendered at 4x and averaged down to 256 px, transparent where scene depth found nothing.
+
+	constexpr int32 OSDevIconSize = 256;
+	constexpr int32 OSDevIconSuper = 4;
+	constexpr double OSDevIconFov = 25.0;
+
+	struct FOSDevIconSubject
+	{
+		/** As in Desc_OS_<Name>. */
+		FString Name;
+		/** The piece first, then a base's port holes. */
+		TArray<TWeakObjectPtr<AActor>> Actors;
+		/** A base's own track: drawn in the pictures tagged "t", left out of those tagged "n". */
+		TWeakObjectPtr<AActor> Track;
+		/** The mirrored station: the views are mirrored too, so its icon reads as the mirror image of the station's. */
+		bool bMirrored = false;
+		/** Framing only: when set, the camera fits these instead of Actors, so a part of a group is pictured with the
+		 * group's camera (the mod icon's mask of one base in a pair). */
+		TArray<TWeakObjectPtr<AActor>> FrameActors;
+	};
+
+	struct FOSDevIconVariant
+	{
+		/** Degrees around the subject's up axis from its +X (positive: toward its +Y, the deck side of a station). */
+		double Yaw;
+		/** Degrees above the horizon. */
+		double Pitch;
+		bool bTrack;
+	};
+
+	struct FOSDevIconRig
+	{
+		TWeakObjectPtr<ASceneCapture2D> Capture;
+		TStrongObjectPtr<UTextureRenderTarget2D> Colour;
+		TStrongObjectPtr<UTextureRenderTarget2D> Depth;
+		FString Directory;
+		/** Mean linear luminance of the first subject's main picture that the exposure is set for. */
+		double Target = 0.18;
+		float Bias = 0.0f;
+		bool bCalibrated = false;
+		int32 Subjects = 0;
+		int32 Passed = 0;
+		int32 Written = 0;
+	};
+
+	struct FOSDevIconStats
+	{
+		double Coverage = 0.0;
+		double Luminance = 0.0;
+		int32 Parts = 0;
+		int32 InstanceParts = 0;
+		int32 Hidden = 0;
+		/** Other actors' instances still drawn inside the picture (want 0). */
+		int32 Foreign = 0;
+		FVector Size = FVector::ZeroVector;
+	};
+
+	struct FOSDevIconView
+	{
+		FVector Eye = FVector::ZeroVector;
+		FRotator Rotation = FRotator::ZeroRotator;
+	};
+
+	/**
+	 * An instance handle's hidden flag (protected, no getter). HideInstance leaves an already hidden instance alone and
+	 * UnHideInstance shows any hidden one (both decompiled, CL 520140), so a capture shows again only what it hid itself.
+	 */
+	struct FOSDevInstanceHandleAccess : FInstanceOwnershipHandle
+	{
+		static bool IsHidden(const FInstanceHandle& Handle)
+		{
+			bool FInstanceHandle::* const Flag = &FOSDevInstanceHandleAccess::IsBigOffsetHidden;
+			return Handle.*Flag;
+		}
+	};
+
+	void OSDevIconHandles(const AActor* Actor, TArray<FInstanceHandlePtr>& Out)
+	{
+		if (const AFGBuildable* Buildable = Cast<AFGBuildable>(Actor))
+		{
+			Out.Append(Buildable->GetLightweightInstanceHandles().HandleArray);
+			Out.Append(Buildable->GetDynamicLightweightInstanceHandles().HandleArray);
+		}
+	}
+
+	const UPrimitiveComponent* OSDevIconInstanceComponent(const FInstanceHandlePtr& Handle)
+	{
+		return Handle.IsValid() && Handle->IsInstanced() && !FOSDevInstanceHandleAccess::IsHidden(*Handle) ? Handle->GetInstanceComponent() : nullptr;
+	}
+
+	TArray<AActor*> OSDevIconActors(const FOSDevIconSubject& Subject, const bool bTrack)
+	{
+		TArray<AActor*> Actors;
+		for (const TWeakObjectPtr<AActor>& Actor : Subject.Actors)
+		{
+			if (Actor.IsValid())
+			{
+				Actors.Add(Actor.Get());
+			}
+		}
+		if (bTrack && Subject.Track.IsValid() && Actors.Num() > 0)
+		{
+			Actors.AddUnique(Subject.Track.Get());
+		}
+		return Actors;
+	}
+
+	/** The actors the camera is fitted to: FrameActors when set, else the drawn ones. */
+	TArray<AActor*> OSDevIconFramingActors(const FOSDevIconSubject& Subject, const bool bTrack)
+	{
+		TArray<AActor*> Actors;
+		for (const TWeakObjectPtr<AActor>& Actor : Subject.FrameActors)
+		{
+			if (Actor.IsValid())
+			{
+				Actors.Add(Actor.Get());
+			}
+		}
+		return Actors.Num() > 0 ? Actors : OSDevIconActors(Subject, bTrack);
+	}
+
+	/** Corners of the bounds of everything Actors draw: their visible components and their lightweight instances. */
+	void OSDevIconPoints(const TArray<AActor*>& Actors, TArray<FVector>& Out, FOSDevIconStats& Stats)
+	{
+		auto AddBox = [&Out](const FBox& Box)
+		{
+			if (Box.IsValid)
+			{
+				FVector Corners[8];
+				Box.GetVertices(Corners);
+				Out.Append(Corners, 8);
+			}
+		};
+		for (AActor* Actor : Actors)
+		{
+			Actor->ForEachComponent<UPrimitiveComponent>(false, [&AddBox, &Stats](UPrimitiveComponent* Part)
+			{
+				// Visible ones (IsVisible is false under bHiddenInGame, as on the clearance boxes), none over 100 m across.
+				if (Part->IsRegistered() && Part->IsVisible() && Part->Bounds.SphereRadius > 1.0 && Part->Bounds.SphereRadius < 5000.0)
+				{
+					AddBox(Part->Bounds.GetBox());
+					++Stats.Parts;
+				}
+			});
+			TArray<FInstanceHandlePtr> Handles;
+			OSDevIconHandles(Actor, Handles);
+			for (const FInstanceHandlePtr& Handle : Handles)
+			{
+				const UStaticMeshComponent* Instances = Cast<UStaticMeshComponent>(OSDevIconInstanceComponent(Handle));
+				if (const UStaticMesh* Mesh = Instances ? Instances->GetStaticMesh() : nullptr)
+				{
+					AddBox(Mesh->GetBoundingBox().TransformBy(Handle->GetWorldTransform()));
+					++Stats.InstanceParts;
+				}
+			}
+		}
+	}
+
+	/** Where the camera stands so that all Points fit the picture (6% margin), seen from Yaw/Pitch in the subject's frame. */
+	bool OSDevIconFrame(const TArray<FVector>& Points, const FQuat& SubjectRotation, const double YawDeg, const double PitchDeg, FOSDevIconView& Out)
+	{
+		if (Points.Num() == 0)
+		{
+			return false;
+		}
+		const double Yaw = FMath::DegreesToRadians(YawDeg);
+		const double Pitch = FMath::DegreesToRadians(PitchDeg);
+		const FVector Back = SubjectRotation.RotateVector(FVector(FMath::Cos(Pitch) * FMath::Cos(Yaw), FMath::Cos(Pitch) * FMath::Sin(Yaw), FMath::Sin(Pitch)));
+		const FRotator Rotation = (-Back).Rotation();
+		const FQuat Q = Rotation.Quaternion();
+		const FVector Forward = Q.GetForwardVector(), Right = Q.GetRightVector(), Up = Q.GetUpVector();
+		const double Tan = FMath::Tan(FMath::DegreesToRadians(OSDevIconFov * 0.5)) / 1.06;
+		FVector Centre = FBox(Points).GetCenter();
+		auto FitDistance = [&Points, &Centre, Forward, Right, Up, Tan]()
+		{
+			double Distance = 0.0;
+			for (const FVector& Point : Points)
+			{
+				const FVector V = Point - Centre;
+				Distance = FMath::Max(Distance, FMath::Max(FMath::Abs(V | Right), FMath::Abs(V | Up)) / Tan - (V | Forward));
+			}
+			return Distance;
+		};
+		double Distance = FitDistance();
+		// In perspective the box's centre isn't the picture's: move sideways to centre the projected extents, then fit again.
+		for (int32 Pass = 0; Pass < 3; ++Pass)
+		{
+			double MinX = DBL_MAX, MaxX = -DBL_MAX, MinY = DBL_MAX, MaxY = -DBL_MAX;
+			for (const FVector& Point : Points)
+			{
+				const FVector V = Point - Centre;
+				const double Depth = FMath::Max(Distance + (V | Forward), 1.0);
+				MinX = FMath::Min(MinX, (V | Right) / Depth);
+				MaxX = FMath::Max(MaxX, (V | Right) / Depth);
+				MinY = FMath::Min(MinY, (V | Up) / Depth);
+				MaxY = FMath::Max(MaxY, (V | Up) / Depth);
+			}
+			Centre += (Right * ((MinX + MaxX) * 0.5) + Up * ((MinY + MaxY) * 0.5)) * Distance;
+			Distance = FitDistance();
+		}
+		Out.Eye = Centre - Forward * Distance;
+		Out.Rotation = Rotation;
+		return true;
+	}
+
+	/** The world's sun: its brightest visible directional light. */
+	UDirectionalLightComponent* OSDevIconSun(UWorld* World)
+	{
+		UDirectionalLightComponent* Best = nullptr;
+		for (TObjectIterator<UDirectionalLightComponent> It; It; ++It)
+		{
+			if (It->GetWorld() == World && It->IsRegistered() && It->IsVisible() && It->bAffectsWorld && (!Best || It->Intensity > Best->Intensity))
+			{
+				Best = *It;
+			}
+		}
+		return Best;
+	}
+
+	bool OSDevIconRigUp(UWorld* World, FOSDevIconRig& Rig)
+	{
+		ASceneCapture2D* Actor = World->SpawnActor<ASceneCapture2D>(FVector::ZeroVector, FRotator::ZeroRotator);
+		if (!Actor)
+		{
+			return false;
+		}
+		USceneCaptureComponent2D* Capture = Actor->GetCaptureComponent2D();
+		Capture->bCaptureEveryFrame = false;
+		Capture->bCaptureOnMovement = false;
+		// A view state, or the renderer skips the exposure pass and tonemaps at exposure 1 whatever the bias says (dev124:
+		// GetEyeAdaptationBuffer hands transient views a buffer of ones). AEM_Manual clamps to one value, so no history is needed.
+		Capture->bAlwaysPersistRenderingState = true;
+		Capture->PrimitiveRenderMode = ESceneCapturePrimitiveRenderMode::PRM_UseShowOnlyList;
+		Capture->FOVAngle = OSDevIconFov;
+		// The piece on nothing: no sky, fog, clouds or lens effects. Edges are smoothed by rendering 4x and averaging.
+		Capture->ShowFlags.SetAtmosphere(false);
+		Capture->ShowFlags.SetFog(false);
+		Capture->ShowFlags.SetVolumetricFog(false);
+		Capture->ShowFlags.SetCloud(false);
+		Capture->ShowFlags.SetBloom(false);
+		Capture->ShowFlags.SetMotionBlur(false);
+		Capture->ShowFlags.SetDepthOfField(false);
+		Capture->ShowFlags.SetVignette(false);
+		Capture->ShowFlags.SetAntiAliasing(false);
+		Capture->ShowFlags.SetTemporalAA(false);
+		// The EyeAdaptation flag stays on: without it the manual exposure (bias) is replaced by a default.
+		// Lens flares and grain are fixed show flags in Shipping: turned off through the post process instead.
+		FPostProcessSettings& Post = Capture->PostProcessSettings;
+		Post.bOverride_LensFlareIntensity = true;
+		Post.LensFlareIntensity = 0.0f;
+		Post.bOverride_FilmGrainIntensity = true;
+		Post.FilmGrainIntensity = 0.0f;
+		Post.bOverride_AutoExposureMethod = true;
+		Post.AutoExposureMethod = AEM_Manual;
+		Post.bOverride_AutoExposureApplyPhysicalCameraExposure = true;
+		Post.AutoExposureApplyPhysicalCameraExposure = false;
+		Post.bOverride_AutoExposureBias = true;
+		Post.AutoExposureBias = 0.0f;
+		// With a view state, Lumen GI/reflections would run and build up over frames (pictures would depend on the capture
+		// order); without one they never ran. Pinned to the methods that need no history.
+		Post.bOverride_DynamicGlobalIlluminationMethod = true;
+		Post.DynamicGlobalIlluminationMethod = EDynamicGlobalIlluminationMethod::None;
+		Post.bOverride_ReflectionMethod = true;
+		Post.ReflectionMethod = EReflectionMethod::None;
+		Capture->PostProcessBlendWeight = 1.0f;
+		auto MakeTarget = [](const ETextureRenderTargetFormat Format)
+		{
+			UTextureRenderTarget2D* Target = NewObject<UTextureRenderTarget2D>(GetTransientPackage());
+			Target->RenderTargetFormat = Format;
+			Target->ClearColor = FLinearColor::Transparent;
+			Target->bAutoGenerateMips = false;
+			Target->InitAutoFormat(OSDevIconSize * OSDevIconSuper, OSDevIconSize * OSDevIconSuper);
+			Target->UpdateResourceImmediate(true);
+			return Target;
+		};
+		Rig.Capture = Actor;
+		Rig.Colour.Reset(MakeTarget(RTF_RGBA8));
+		Rig.Depth.Reset(MakeTarget(RTF_RGBA16f));
+		return true;
+	}
+
+	/**
+	 * One picture of Subject alone (OutIcon: 256 x 256 BGRA, transparent background; null to measure only). False when
+	 * nothing could be drawn or read back.
+	 */
+	bool OSDevIconCapture(UWorld* World, FOSDevIconRig& Rig, const FOSDevIconSubject& Subject, const FOSDevIconVariant& Variant, const float Bias,
+		TArray<FColor>* OutIcon, FOSDevIconStats& Stats)
+	{
+		ASceneCapture2D* CaptureActor = Rig.Capture.Get();
+		const TArray<AActor*> Actors = OSDevIconActors(Subject, Variant.bTrack);
+		if (!CaptureActor || Actors.Num() == 0 || !Rig.Colour.IsValid() || !Rig.Depth.IsValid())
+		{
+			return false;
+		}
+		USceneCaptureComponent2D* Capture = CaptureActor->GetCaptureComponent2D();
+		const TArray<AActor*> Framing = OSDevIconFramingActors(Subject, Variant.bTrack);
+		TArray<FVector> Points;
+		OSDevIconPoints(Framing, Points, Stats);
+		FOSDevIconView View;
+		if (Framing.Num() == 0 || !OSDevIconFrame(Points, Framing[0]->GetActorQuat(), Subject.bMirrored ? -Variant.Yaw : Variant.Yaw, Variant.Pitch, View))
+		{
+			return false;
+		}
+		Stats.Size = FBox(Points).GetSize();
+		Capture->SetWorldLocationAndRotation(View.Eye, View.Rotation);
+		const FQuat ViewQuat = View.Rotation.Quaternion();
+		const FVector Forward = ViewQuat.GetForwardVector(), Right = ViewQuat.GetRightVector(), Up = ViewQuat.GetUpVector();
+		const double Tan = FMath::Tan(FMath::DegreesToRadians(OSDevIconFov * 0.5));
+
+		// The instance components that draw the subject's lightweight instances, and its instances' indices on each (an
+		// instance's index on its component is its handle ID: HideInstance reads the instance's transform with it).
+		TSet<AActor*> Own(Actors);
+		TMap<const UPrimitiveComponent*, TSet<int32>> OwnInstances;
+		for (AActor* Actor : Actors)
+		{
+			TArray<FInstanceHandlePtr> Handles;
+			OSDevIconHandles(Actor, Handles);
+			for (const FInstanceHandlePtr& Handle : Handles)
+			{
+				if (const UPrimitiveComponent* Instances = OSDevIconInstanceComponent(Handle))
+				{
+					OwnInstances.FindOrAdd(Instances).Add(int32(Handle->GetHandleID()));
+				}
+			}
+		}
+		// Everyone else's instances on those components: hidden for the capture.
+		TArray<FInstanceOwnershipHandle*> Hidden;
+		for (TActorIterator<AFGBuildable> It(World); It; ++It)
+		{
+			if (Own.Contains(*It))
+			{
+				continue;
+			}
+			TArray<FInstanceHandlePtr> Handles;
+			OSDevIconHandles(*It, Handles);
+			for (const FInstanceHandlePtr& Handle : Handles)
+			{
+				const UPrimitiveComponent* Instances = OSDevIconInstanceComponent(Handle);
+				if (Instances && OwnInstances.Contains(Instances))
+				{
+					// A buildable's handles are all ownership handles (its getters hand out mInstanceHandles' entries as base handles).
+					FInstanceOwnershipHandle* Owned = static_cast<FInstanceOwnershipHandle*>(Handle.Get());
+					Owned->HideInstance(true);
+					Hidden.Add(Owned);
+				}
+			}
+		}
+		Stats.Hidden = Hidden.Num();
+		// Whatever else is still drawn on those components inside the picture (lightweight buildables have no actor to
+		// hide them through): counted by instance origin, so the line shows whether the picture holds only the subject.
+		for (const TPair<const UPrimitiveComponent*, TSet<int32>>& Entry : OwnInstances)
+		{
+			const UInstancedStaticMeshComponent* Instances = Cast<UInstancedStaticMeshComponent>(Entry.Key);
+			for (int32 Index = 0; Instances && Index < Instances->GetInstanceCount(); ++Index)
+			{
+				FTransform Transform;
+				if (Entry.Value.Contains(Index) || !Instances->GetInstanceTransform(Index, Transform, true) || Transform.GetScale3D().GetAbsMin() < 0.01)
+				{
+					continue;
+				}
+				const FVector V = Transform.GetLocation() - View.Eye;
+				const double Depth = V | Forward;
+				if (Depth > 0.0 && FMath::Abs(V | Right) < Depth * Tan && FMath::Abs(V | Up) < Depth * Tan)
+				{
+					++Stats.Foreign;
+				}
+			}
+		}
+		Capture->ShowOnlyActors.Reset();
+		Capture->ClearShowOnlyComponents();
+		for (AActor* Actor : Actors)
+		{
+			Capture->ShowOnlyActors.Add(Actor);
+		}
+		for (const TPair<const UPrimitiveComponent*, TSet<int32>>& Entry : OwnInstances)
+		{
+			Capture->ShowOnlyComponent(const_cast<UPrimitiveComponent*>(Entry.Key));
+		}
+		// Lit from behind the camera's left shoulder, from above (CaptureScene pushes the moved sun and the hidden instances
+		// to the renderer first; both go back right after).
+		UDirectionalLightComponent* Sun = OSDevIconSun(World);
+		const FRotator SunBefore = Sun ? Sun->GetComponentRotation() : FRotator::ZeroRotator;
+		if (Sun)
+		{
+			const FVector From = (-Forward - Right * 0.7 + FVector::UpVector * 0.9).GetSafeNormal();
+			Sun->SetWorldRotation((-From).Rotation());
+		}
+		Capture->PostProcessSettings.AutoExposureBias = Bias;
+		Capture->CaptureSource = SCS_SceneDepth;
+		Capture->TextureTarget = Rig.Depth.Get();
+		Capture->CaptureScene();
+		Capture->CaptureSource = SCS_FinalColorLDR;
+		Capture->TextureTarget = Rig.Colour.Get();
+		Capture->CaptureScene();
+		for (FInstanceOwnershipHandle* Owned : Hidden)
+		{
+			Owned->UnHideInstance(true);
+		}
+		if (Sun)
+		{
+			Sun->SetWorldRotation(SunBefore);
+		}
+
+		TArray<FColor> Colour;
+		TArray<FFloat16Color> Depth;
+		FTextureRenderTargetResource* ColourTarget = Rig.Colour->GameThread_GetRenderTargetResource();
+		FTextureRenderTargetResource* DepthTarget = Rig.Depth->GameThread_GetRenderTargetResource();
+		const int32 Wide = OSDevIconSize * OSDevIconSuper;
+		if (!ColourTarget || !DepthTarget || !ColourTarget->ReadPixels(Colour) || !DepthTarget->ReadFloat16Pixels(Depth)
+			|| Colour.Num() != Wide * Wide || Depth.Num() != Wide * Wide)
+		{
+			OSDevReport(*GLog, FString::Printf(TEXT("ICON %s: read back %d colour and %d depth pixels (want %d)"), *Subject.Name, Colour.Num(), Depth.Num(), Wide * Wide));
+			return false;
+		}
+		// Covered where scene depth found something (unrendered pixels read as far away or empty).
+		TBitArray<> Covered(false, Wide * Wide);
+		int64 CoveredCount = 0;
+		double Luminance = 0.0;
+		for (int32 Index = 0; Index < Wide * Wide; ++Index)
+		{
+			const float Distance = Depth[Index].R.GetFloat();
+			if (FMath::IsFinite(Distance) && Distance > 1.0f && Distance < 60000.0f)
+			{
+				Covered[Index] = true;
+				++CoveredCount;
+				const FLinearColor Linear(Colour[Index]);
+				Luminance += 0.2126 * Linear.R + 0.7152 * Linear.G + 0.0722 * Linear.B;
+			}
+		}
+		Stats.Coverage = double(CoveredCount) / double(Wide * Wide);
+		Stats.Luminance = CoveredCount > 0 ? Luminance / double(CoveredCount) : 0.0;
+		if (OutIcon)
+		{
+			// 4 x 4 samples per pixel: colour averaged (linear) over the covered ones, alpha = the covered share.
+			OutIcon->SetNumZeroed(OSDevIconSize * OSDevIconSize);
+			for (int32 Y = 0; Y < OSDevIconSize; ++Y)
+			{
+				for (int32 X = 0; X < OSDevIconSize; ++X)
+				{
+					FLinearColor Sum = FLinearColor::Transparent;
+					int32 Count = 0;
+					for (int32 SY = 0; SY < OSDevIconSuper; ++SY)
+					{
+						for (int32 SX = 0; SX < OSDevIconSuper; ++SX)
+						{
+							const int32 Index = (Y * OSDevIconSuper + SY) * Wide + X * OSDevIconSuper + SX;
+							if (Covered[Index])
+							{
+								Sum += FLinearColor(Colour[Index]);
+								++Count;
+							}
+						}
+					}
+					FColor& Pixel = (*OutIcon)[Y * OSDevIconSize + X];
+					if (Count > 0)
+					{
+						Pixel = (Sum / float(Count)).ToFColor(true);
+						Pixel.A = uint8(FMath::RoundToInt(255.0f * Count / float(OSDevIconSuper * OSDevIconSuper)));
+					}
+				}
+			}
+		}
+		return true;
+	}
+
+	bool OSDevIconWritePng(const FString& File, const TArray<FColor>& Pixels)
+	{
+		IImageWrapperModule* Module = FModuleManager::LoadModulePtr<IImageWrapperModule>(TEXT("ImageWrapper"));
+		const TSharedPtr<IImageWrapper> Image = Module ? Module->CreateImageWrapper(EImageFormat::PNG) : nullptr;
+		return Image && Image->SetRaw(Pixels.GetData(), int64(Pixels.Num()) * sizeof(FColor), OSDevIconSize, OSDevIconSize, ERGBFormat::BGRA, 8)
+			&& FFileHelper::SaveArrayToFile(Image->GetCompressed(), *File);
+	}
+
+	/** Exposure for all pictures, from the first subject's main view (or -OpenStationsIconBias=<EV>). */
+	void OSDevIconCalibrate(UWorld* World, FOSDevIconRig& Rig, const FOSDevIconSubject& Subject)
+	{
+		Rig.bCalibrated = true;
+		if (FParse::Value(FCommandLine::Get(), TEXT("-OpenStationsIconBias="), Rig.Bias))
+		{
+			OSDevReport(*GLog, FString::Printf(TEXT("ICONS exposure: bias %.2f (given)"), Rig.Bias));
+			return;
+		}
+		const FOSDevIconVariant Main{ 35.0, 25.0, true };
+		float Bias = 0.0f;
+		for (int32 Step = 0; Step < 6; ++Step)
+		{
+			FOSDevIconStats Stats;
+			if (!OSDevIconCapture(World, Rig, Subject, Main, Bias, nullptr, Stats) || Stats.Coverage <= 0.0)
+			{
+				OSDevReport(*GLog, FString::Printf(TEXT("ICONS exposure step %d: nothing drawn at bias %.2f"), Step, Bias));
+				break;
+			}
+			// The tone curve isn't linear: a few steps toward the wanted mean.
+			const double Delta = Stats.Luminance <= 0.0005 ? 4.0 : Stats.Luminance >= 0.95 ? -3.0 : FMath::Log2(Rig.Target / Stats.Luminance);
+			OSDevReport(*GLog, FString::Printf(TEXT("ICONS exposure step %d: bias %.2f, mean %.3f over %.0f%% of the picture"), Step, Bias, Stats.Luminance, Stats.Coverage * 100.0));
+			if (FMath::Abs(Delta) < 0.1)
+			{
+				break;
+			}
+			Bias = FMath::Clamp(Bias + float(Delta), -16.0f, 16.0f);
+		}
+		Rig.Bias = Bias;
+		const UDirectionalLightComponent* Sun = OSDevIconSun(World);
+		OSDevReport(*GLog, FString::Printf(TEXT("ICONS exposure: bias %.2f for mean %.2f; sun %s (intensity %.1f)"), Rig.Bias, Rig.Target,
+			*GetPathNameSafe(Sun), Sun ? Sun->Intensity : 0.0f));
+	}
+
+	/** The pictures of one subject, Icon_<Name>_y<yaw>p<pitch>[t|n].png, after 3 s of the player's view on it (textures stream in for that view). */
+	void OSDevIconShoot(UWorld* World, TSharedRef<FOSDevIconRig> Rig, const FOSDevIconSubject& Subject, TFunction<void()> Done)
+	{
+		++Rig->Subjects;
+		AActor* Main = Subject.Actors.Num() > 0 ? Subject.Actors[0].Get() : nullptr;
+		if (!Main)
+		{
+			OSDevReport(*GLog, FString::Printf(TEXT("ICON %s FAIL: not built"), *Subject.Name));
+			Done();
+			return;
+		}
+		APlayerController* Controller = World->GetFirstPlayerController();
+		TWeakObjectPtr<ACameraActor> Camera;
+		FOSDevIconStats Probe;
+		TArray<FVector> Points;
+		const TArray<AActor*> Framing = OSDevIconFramingActors(Subject, true);
+		OSDevIconPoints(Framing, Points, Probe);
+		FOSDevIconView View;
+		if (Controller && Framing.Num() > 0 && OSDevIconFrame(Points, Framing[0]->GetActorQuat(), Subject.bMirrored ? -35.0 : 35.0, 25.0, View))
+		{
+			if (AFGCharacterPlayer* Player = Cast<AFGCharacterPlayer>(Controller->GetPawn()); Player && Player->IsBuildGunEquipped())
+			{
+				Player->ToggleBuildGun();
+			}
+			Camera = World->SpawnActor<ACameraActor>(View.Eye, View.Rotation);
+			if (Camera.IsValid())
+			{
+				Camera->GetCameraComponent()->SetFieldOfView(float(OSDevIconFov));
+				Controller->SetViewTargetWithBlend(Camera.Get(), 0.0f);
+			}
+		}
+		FTimerHandle Handle;
+		World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [World, Rig, Subject, Done, Camera]()
+		{
+			OSDevHideOutlines(World);
+			if (!Rig->bCalibrated)
+			{
+				OSDevIconCalibrate(World, *Rig, Subject);
+			}
+			static const FOSDevIconVariant Variants[] = {
+				{ 35.0, 25.0, true }, { 35.0, 40.0, true }, { 145.0, 25.0, true }, { 145.0, 40.0, true },
+				{ 35.0, 25.0, false }, { 35.0, 40.0, false }, { 145.0, 25.0, false }, { 145.0, 40.0, false } };
+			const bool bHasTrack = Subject.Track.IsValid();
+			int32 Tried = 0, Wrote = 0, Foreign = 0;
+			FOSDevIconStats MainStats;
+			for (const FOSDevIconVariant& Variant : Variants)
+			{
+				if (!Variant.bTrack && !bHasTrack)
+				{
+					continue;   // a piece has no track: these would repeat the pictures above
+				}
+				const FString Tag = FString::Printf(TEXT("y%.0fp%.0f%s"), Variant.Yaw, Variant.Pitch, bHasTrack ? (Variant.bTrack ? TEXT("t") : TEXT("n")) : TEXT(""));
+				const FString File = FPaths::Combine(Rig->Directory, FString::Printf(TEXT("Icon_%s_%s.png"), *Subject.Name, *Tag));
+				FOSDevIconStats Stats;
+				TArray<FColor> Icon;
+				if (OSDevIconCapture(World, *Rig, Subject, Variant, Rig->Bias, &Icon, Stats) && OSDevIconWritePng(File, Icon))
+				{
+					++Wrote;
+					++Rig->Written;
+				}
+				Foreign = FMath::Max(Foreign, Stats.Foreign);
+				if (Tried++ == 0)
+				{
+					MainStats = Stats;
+				}
+			}
+			const bool bPass = Tried > 0 && Wrote == Tried && Foreign == 0 && MainStats.Coverage > 0.02 && MainStats.Coverage < 0.95;
+			Rig->Passed += bPass ? 1 : 0;
+			OSDevReport(*GLog, FString::Printf(TEXT("ICON %s %s: %d of %d pictures; main view %.0f%% covered, mean %.3f, %d parts + %d instances, ")
+				TEXT("%d others' instances hidden, %d still in the picture (want 0), %.1f x %.1f x %.1f m"), *Subject.Name, bPass ? TEXT("PASS") : TEXT("FAIL"),
+				Wrote, Tried, MainStats.Coverage * 100.0, MainStats.Luminance, MainStats.Parts, MainStats.InstanceParts, MainStats.Hidden, Foreign,
+				MainStats.Size.X / 100.0, MainStats.Size.Y / 100.0, MainStats.Size.Z / 100.0));
+			if (APlayerController* Viewer = World->GetFirstPlayerController(); Viewer && Viewer->GetPawn())
+			{
+				Viewer->SetViewTargetWithBlend(Viewer->GetPawn(), 0.0f);
+			}
+			if (Camera.IsValid())
+			{
+				Camera->Destroy();
+			}
+			Done();
+		}), 3.0f, false);
+	}
+
+	/** A base as a subject: the base, its port holes, and its own track. */
+	FOSDevIconSubject OSDevIconBaseSubject(UWorld* World, const FString& Name, AFGBuildable* Base)
+	{
+		FOSDevIconSubject Subject;
+		Subject.Name = Name;
+		Subject.bMirrored = Name == TEXT("StationRight");
+		if (!Base)
+		{
+			return Subject;
+		}
+		Subject.Actors.Add(Base);
+		for (TActorIterator<AOSPortHole> It(World); It; ++It)
+		{
+			if (const UFGFactoryConnectionComponent* Port = It->GetPort(); Port && Port->GetOwner() == Base)
+			{
+				Subject.Actors.Add(*It);
+			}
+		}
+		// mRailroadTrack is protected, with no getter (as OSCargoSlideUnder reads it).
+		if (const FObjectPropertyBase* Property = FindFProperty<FObjectPropertyBase>(AFGBuildableTrainPlatform::StaticClass(), TEXT("mRailroadTrack"));
+			Property && Base->IsA<AFGBuildableTrainPlatform>())
+		{
+			Subject.Track = Cast<AActor>(Property->GetObjectPropertyValue_InContainer(Base));
+		}
+		return Subject;
+	}
+
+	void OSDevIconShootAll(UWorld* World, TSharedRef<FOSDevIconRig> Rig, TSharedRef<TArray<FOSDevIconSubject>> Subjects, const int32 Index, TFunction<void()> Done)
+	{
+		if (Index >= Subjects->Num())
+		{
+			Done();
+			return;
+		}
+		OSDevIconShoot(World, Rig, (*Subjects)[Index], [World, Rig, Subjects, Index, Done]()
+		{
+			OSDevIconShootAll(World, Rig, Subjects, Index + 1, Done);
+		});
+	}
+
+	void OSDevIcons(UWorld* World)
+	{
+		TSharedRef<FOSDevIconRig> Rig = MakeShared<FOSDevIconRig>();
+		if (!FParse::Value(FCommandLine::Get(), TEXT("-OpenStationsShotDir="), Rig->Directory))
+		{
+			Rig->Directory = FPaths::ProjectSavedDir() / TEXT("OpenStations");
+		}
+		Rig->Directory = FPaths::Combine(Rig->Directory, TEXT("Icons"));
+		IFileManager::Get().MakeDirectory(*Rig->Directory, true);
+		double Target = 0.0;
+		if (FParse::Value(FCommandLine::Get(), TEXT("-OpenStationsIconTarget="), Target) && Target > 0.0 && Target < 1.0)
+		{
+			Rig->Target = Target;
+		}
+		OSDevUnlockTrains(World, *GLog);
+		FTimerHandle Handle;
+		World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [World, Rig]()
+		{
+			AFGCharacterPlayer* Player = OSDevFirstPlayer(World);
+			if (!Player || !OSDevIconRigUp(World, *Rig))
+			{
+				OSDevReport(*GLog, FString::Printf(TEXT("ICONS FAIL: %s"), Player ? TEXT("no scene capture") : TEXT("no player")));
+				UE_LOG(LogOpenStations, Log, TEXT("OPENSTATIONS ICONS DONE"));
+				return;
+			}
+			if (AFGTimeOfDaySubsystem* Time = AFGTimeOfDaySubsystem::Get(World))
+			{
+				Time->SetDaySeconds(39600.0f);
+			}
+			// The port variants' pad and rows (14 cargo bases, each behind a station), and a third column: the station and
+			// empty bases, each behind a station of its own (the first row's station is the Station subject), and the
+			// mirrored station alone. 24 m past the second column, so its stations can't snap onto that column's bases.
+			const FVector Origin(-81600.0, 217477.0, 11492.0);
+			OSDevSpawnPortVariantPad(World, Origin);
+			Player->TeleportTo(Origin + FVector(4000.0, 4000.0, 300.0), FRotator::ZeroRotator);
+			TSharedRef<FOSDevPlan> Plan = MakeShared<FOSDevPlan>();
+			TSharedRef<TArray<AFGBuildable*>> Cargo = OSDevAddPortVariantSteps(World, Plan, Origin, TEXT("ICONS"));
+			TSharedRef<TMap<FString, AFGBuildable*>> Built = MakeShared<TMap<FString, AFGBuildable*>>();
+			static const TCHAR* const Rows[][2] = {
+				{ TEXT("Station"), TEXT("Empty") }, { TEXT("Station"), TEXT("StationOver") }, { TEXT("Station"), TEXT("StationUnder") },
+				{ TEXT("Station"), TEXT("EmptyOver") }, { TEXT("Station"), TEXT("EmptyUnder") }, { TEXT("StationRight"), nullptr } };
+			for (int32 Row = 0; Row < UE_ARRAY_COUNT(Rows); ++Row)
+			{
+				const FVector At = Origin + FVector(9600.0, -3000.0 + Row * OSDevPortVariantRowPitch, 60.0);
+				const FString HeadName = Rows[Row][0];
+				const bool bHeadIsSubject = Row == 0 || !Rows[Row][1];
+				TSharedRef<AFGBuildable*> Head = MakeShared<AFGBuildable*>(nullptr);
+				Plan->Steps.Add([World, At, Head, HeadName, bHeadIsSubject, Built](TFunction<void()> Next)
+				{
+					OSDevGunBuild(World, OSDevFindPieceRecipe(HeadName), HeadName, OSDevPointAimAt(At), [Head, HeadName, bHeadIsSubject, Built, Next](AFGBuildable* Base)
+					{
+						*Head = Base;
+						if (Base && bHeadIsSubject)
+						{
+							Built->Add(HeadName, Base);
+						}
+						Next();
+					});
+				});
+				if (const TCHAR* const After = Rows[Row][1])
+				{
+					const FString Name = After;
+					Plan->Steps.Add([World, Head, Name, Built](TFunction<void()> Next)
+					{
+						if (!*Head)
+						{
+							OSDevReport(*GLog, FString::Printf(TEXT("ICONS %s: NOT BUILT (its station wasn't)"), *Name));
+							Next();
+							return;
+						}
+						OSDevGunBuild(World, OSDevFindPieceRecipe(Name), Name, OSDevAfterAim([Head]() { return *Head; }), [Name, Built, Next](AFGBuildable* Base)
+						{
+							if (Base)
+							{
+								Built->Add(Name, Base);
+							}
+							Next();
+						});
+					});
+				}
+			}
+			// The mod icon's pair, in the column's free seventh row: an under-track freight base behind an under-track
+			// station, and 8 m beside it (+Y) an over-track freight base behind an over-track station, built as the
+			// showcase's chains G and F are (the second head aimed beside the first, from nearly above).
+			{
+				const FVector At = Origin + FVector(9600.0, -3000.0 + 6 * OSDevPortVariantRowPitch, 60.0);
+				TSharedRef<AFGBuildable*> UnderHead = MakeShared<AFGBuildable*>(nullptr);
+				TSharedRef<AFGBuildable*> OverHead = MakeShared<AFGBuildable*>(nullptr);
+				auto PairStep = [World, Plan, Built](const TCHAR* Recipe, FOSDevAim Aim, TSharedRef<AFGBuildable*> Into, const TCHAR* Key)
+				{
+					Plan->Steps.Add([World, Recipe, Aim, Into, Key, Built](TFunction<void()> Next)
+					{
+						OSDevGunBuild(World, OSDevFindPieceRecipe(Recipe), Recipe, Aim, [Into, Key, Built, Next](AFGBuildable* Base)
+						{
+							*Into = Base;
+							if (Base && Key)
+							{
+								Built->Add(Key, Base);
+							}
+							Next();
+						});
+					});
+				};
+				TSharedRef<AFGBuildable*> Ignored = MakeShared<AFGBuildable*>(nullptr);
+				PairStep(TEXT("StationUnder"), OSDevPointAimAt(At), UnderHead, nullptr);
+				PairStep(TEXT("FreightUnder"), OSDevAfterAim([UnderHead]() { return *UnderHead; }), Ignored, TEXT("Pair_FreightUnder"));
+				PairStep(TEXT("StationOver"), FOSDevAim([UnderHead](FOSDevTarget& Out)
+				{
+					if (!*UnderHead)
+					{
+						return false;
+					}
+					Out.Point = (*UnderHead)->GetActorLocation() + FVector(0.0, OpenStations::PairTrackPitch, 10.0);
+					Out.Approach = FVector(0.0, -1.0, 0.0);
+					Out.bFromAbove = true;
+					Out.AboveHeight = OpenStations::OverFrameTop + 420.0;
+					return true;
+				}), OverHead, nullptr);
+				PairStep(TEXT("FreightOver"), OSDevAfterAim([OverHead]() { return *OverHead; }), Ignored, TEXT("Pair_FreightOver"));
+			}
+			Plan->OnFinished = [World, Rig, Cargo, Built](const TArray<FOSDevShot>&)
+			{
+				for (AFGBuildable* Base : *Cargo)
+				{
+					FString Name = Base->GetClass()->GetName();
+					Name.RemoveFromStart(TEXT("Build_OS_"));
+					Name.RemoveFromEnd(TEXT("_C"));
+					Built->Add(Name, Base);
+				}
+				// Menu order; a missing one gets its FAIL line.
+				TArray<FString> Names = { TEXT("Station"), TEXT("StationRight"), TEXT("StationOver"), TEXT("StationUnder") };
+				for (const TCHAR* Kind : { TEXT("Freight"), TEXT("Fluid") })
+				{
+					for (const TCHAR* Direction : { TEXT(""), TEXT("Below"), TEXT("Up"), TEXT("Over"), TEXT("Under"), TEXT("OverSide"), TEXT("UnderSide") })
+					{
+						Names.Add(FString(Kind) + Direction);
+					}
+				}
+				Names.Append({ TEXT("Empty"), TEXT("EmptyOver"), TEXT("EmptyUnder") });
+				TSharedRef<TArray<FOSDevIconSubject>> Bases = MakeShared<TArray<FOSDevIconSubject>>();
+				for (const FString& Name : Names)
+				{
+					Bases->Add(OSDevIconBaseSubject(World, Name, Built->FindRef(Name)));
+				}
+				// The bases first, with nothing on them; then each piece right after it is built, before anything is
+				// added to it (a span or walkway changes a gantry's beam ends).
+				OSDevIconShootAll(World, Rig, Bases, 0, [World, Rig, Built]()
+				{
+					TSharedRef<FOSDevPlan> Pieces = MakeShared<FOSDevPlan>();
+					TSharedRef<TMap<FString, AFGBuildable*>> PieceBuilt = MakeShared<TMap<FString, AFGBuildable*>>();
+					auto Piece = [World, Rig, Pieces, PieceBuilt](const TCHAR* Name, FOSDevAim Aim)
+					{
+						Pieces->Steps.Add([World, Rig, PieceBuilt, Name, Aim](TFunction<void()> Next)
+						{
+							OSDevSetPieceCost(World, Name, true);
+							OSDevGunBuild(World, OSDevFindPieceRecipe(Name), Name, Aim, [World, Rig, PieceBuilt, Name, Next](AFGBuildable* Made)
+							{
+								FOSDevIconSubject Subject;
+								Subject.Name = Name;
+								if (Made)
+								{
+									PieceBuilt->Add(Name, Made);
+									Subject.Actors.Add(Made);
+								}
+								OSDevIconShoot(World, Rig, Subject, Next);
+							});
+						});
+					};
+					auto On = [](TSharedRef<TMap<FString, AFGBuildable*>> Map, const TCHAR* Name) { return [Map, Name]() { return Map->FindRef(Name); }; };
+					Piece(TEXT("Gantry_Station"), OSDevSlotAim(On(Built, TEXT("Station")), UOSAttach_BaseGantrySlot::StaticClass(), 0));
+					Piece(TEXT("Gantry_Freight"), OSDevSlotAim(On(Built, TEXT("Freight")), UOSAttach_BaseGantrySlot::StaticClass(), 0));
+					Piece(TEXT("Gantry_Fluid"), OSDevSlotAim(On(Built, TEXT("Fluid")), UOSAttach_BaseGantrySlot::StaticClass(), 0));
+					Piece(TEXT("Walkway"), OSDevSlotAim(On(PieceBuilt, TEXT("Gantry_Station")), UOSAttach_GantryTopSlot::StaticClass(), 0));
+					// The mod's own icon (Resources/Icon128.png): the over/under pair side by side, and the
+					// under-track base alone with the pair's camera (Mod_PairUnder: the mask make_icons.py brightens it by; its
+					// pit walls are a black material). Mirrored views put the camera on the under-track side, so nothing stands
+					// in front of the under-track base and its mask is exact. Tracks are drawn in every view.
+					Pieces->Steps.Add([World, Rig, Built](TFunction<void()> Next)
+					{
+						const FOSDevIconSubject Under = OSDevIconBaseSubject(World, TEXT("Pair_FreightUnder"), Built->FindRef(TEXT("Pair_FreightUnder")));
+						const FOSDevIconSubject Over = OSDevIconBaseSubject(World, TEXT("Pair_FreightOver"), Built->FindRef(TEXT("Pair_FreightOver")));
+						FOSDevIconSubject Mask;
+						Mask.Name = TEXT("Mod_PairUnder");
+						Mask.bMirrored = true;
+						Mask.Actors = Under.Actors;
+						if (Under.Track.IsValid() && Under.Actors.Num() > 0)
+						{
+							Mask.Actors.Add(Under.Track);
+						}
+						FOSDevIconSubject Pair;
+						Pair.Name = TEXT("Mod_Pair");
+						Pair.bMirrored = true;
+						Pair.Actors = Mask.Actors;
+						if (Over.Actors.Num() > 0)
+						{
+							Pair.Actors.Append(Over.Actors);
+							if (Over.Track.IsValid())
+							{
+								Pair.Actors.Add(Over.Track);
+							}
+						}
+						Mask.FrameActors = Pair.Actors;
+						OSDevIconShoot(World, Rig, Pair, [World, Rig, Mask, Next]() { OSDevIconShoot(World, Rig, Mask, Next); });
+					});
+					Piece(TEXT("Span_Station"), OSDevSlotAim(On(PieceBuilt, TEXT("Gantry_Station")), UOSAttach_GantryMiddleSlot::StaticClass(), 0));
+					Piece(TEXT("Span_Freight"), OSDevSlotAim(On(PieceBuilt, TEXT("Gantry_Freight")), UOSAttach_GantryMiddleSlot::StaticClass(), 0));
+					Piece(TEXT("Span_Fluid"), OSDevSlotAim(On(PieceBuilt, TEXT("Gantry_Fluid")), UOSAttach_GantryMiddleSlot::StaticClass(), 0));
+					Pieces->OnFinished = [World, Rig](const TArray<FOSDevShot>&)
+					{
+						OSDevReport(*GLog, FString::Printf(TEXT("ICONS DONE: %d of %d subjects PASS, %d pictures in %s, exposure bias %.2f"),
+							Rig->Passed, Rig->Subjects, Rig->Written, *Rig->Directory, Rig->Bias));
+						if (Rig->Capture.IsValid())
+						{
+							Rig->Capture->Destroy();
+						}
+						UE_LOG(LogOpenStations, Log, TEXT("OPENSTATIONS ICONS DONE"));
+					};
+					OSDevRunPlan(World, Pieces);
+				});
+			};
+			OSDevRunPlan(World, Plan);
+		}), 3.0f, false);
+	}
+
+	// ---- The build menu with our icons (-OpenStationsDevBuildMenu) ----
+
+	/** The first key mapped to the game's quick switch action, or none. Called by name: no EnhancedInput dependency for a test. */
+	FKey OSDevQuickSwitchKey(UWorld* World)
+	{
+		const APlayerController* Controller = World->GetFirstPlayerController();
+		const ULocalPlayer* Local = Controller ? Controller->GetLocalPlayer() : nullptr;
+		UClass* Class = LoadClass<ULocalPlayerSubsystem>(nullptr, TEXT("/Script/EnhancedInput.EnhancedInputLocalPlayerSubsystem"));
+		UObject* Action = LoadObject<UObject>(nullptr, TEXT("/Game/FactoryGame/Inputs/Equipment/Buildgun/IA_QuickSwitch.IA_QuickSwitch"));
+		UObject* Subsystem = Local && Class ? Local->GetSubsystemBase(Class) : nullptr;
+		UFunction* Query = Subsystem ? Subsystem->FindFunction(TEXT("QueryKeysMappedToAction")) : nullptr;
+		struct FQueryParams
+		{
+			const UObject* Action = nullptr;
+			TArray<FKey> Keys;
+		};
+		if (!Action || !Query || Query->ParmsSize != sizeof(FQueryParams))
+		{
+			OSDevReport(*GLog, FString::Printf(TEXT("BUILDMENU quick switch lookup: action %d, function %d, parms %d (want %d)"),
+				Action ? 1 : 0, Query ? 1 : 0, Query ? Query->ParmsSize : 0, static_cast<int32>(sizeof(FQueryParams))));
+			return FKey();
+		}
+		FQueryParams Params;
+		Params.Action = Action;
+		Subsystem->ProcessEvent(Query, &Params);
+		for (const FKey& Key : Params.Keys)
+		{
+			if (!Key.IsGamepadKey())
+			{
+				return Key;
+			}
+		}
+		return FKey();
+	}
+
+	/** What the game's own quick switch lookup returns for each of our recipes: only ours, and the group sizes. */
+	void OSDevReportQuickSwitchGroups(UWorld* World)
+	{
+		AFGRecipeManager* Recipes = AFGRecipeManager::Get(World);
+		if (!Recipes)
+		{
+			OSDevReport(*GLog, TEXT("BUILDMENU quick switch groups FAIL: no recipe manager"));
+			return;
+		}
+		const TArray<TSubclassOf<UFGRecipe>> Available = Recipes->GetAllAvailableRecipes();
+		TMap<FString, int32> Sizes;
+		int32 Foreign = 0;
+		for (const TSubclassOf<UFGRecipe>& Recipe : Available)
+		{
+			if (!Recipe || !Recipe->GetName().StartsWith(TEXT("Recipe_OS_")))
+			{
+				continue;
+			}
+			UClass* Group = UFGBlueprintFunctionLibrary::GetQuickSwitchGroupFromRecipe(Recipe);
+			if (!Group)
+			{
+				Sizes.FindOrAdd(TEXT("none"))++;
+				continue;
+			}
+			TArray<TSubclassOf<UFGRecipe>> Matches;
+			UFGBlueprintFunctionLibrary::GetMatchingQuickSwitchGroupRecipes(Recipe, Available, Matches);
+			for (const TSubclassOf<UFGRecipe>& Match : Matches)
+			{
+				Foreign += Match && Match->GetName().StartsWith(TEXT("Recipe_OS_")) ? 0 : 1;
+			}
+			Sizes.Add(Group->GetName(), Matches.Num());
+		}
+		FString Text;
+		for (const TPair<FString, int32>& Size : Sizes)
+		{
+			Text += FString::Printf(TEXT(" %s %d"), *Size.Key, Size.Value);
+		}
+		// Six groups, and only the walkway without one.
+		const bool bPass = Foreign == 0 && Sizes.Num() == 7 && Sizes.FindRef(TEXT("none")) == 1;
+		OSDevReport(*GLog, FString::Printf(TEXT("BUILDMENU quick switch groups %s:%s; not ours %d"), bPass ? TEXT("PASS") : TEXT("FAIL"), *Text, Foreign));
+	}
+
+	UFGBuildGunStateBuild* OSDevBuildState(UWorld* World)
+	{
+		APlayerController* Controller = World->GetFirstPlayerController();
+		AFGCharacterPlayer* Player = Controller ? Cast<AFGCharacterPlayer>(Controller->GetPawn()) : nullptr;
+		AFGBuildGun* Gun = Player ? Player->GetBuildGun() : nullptr;
+		return Gun ? Cast<UFGBuildGunStateBuild>(Gun->GetBuildGunStateFor(EBuildGunState::BGS_BUILD)) : nullptr;
+	}
+
+	FString OSDevActiveRecipeName(UWorld* World)
+	{
+		const UFGBuildGunStateBuild* Build = OSDevBuildState(World);
+		const UClass* Recipe = Build ? Build->GetActiveRecipe().Get() : nullptr;
+		return Recipe ? Recipe->GetName() : FString(TEXT("none"));
+	}
+
+	/**
+	 * Puts a freight base in the build gun, then holds the game's quick switch key for 3 s (BuildMenu_03.png while it is
+	 * held) and taps it twice (BuildMenu_04.png after), with TestHelper's key presses. The active recipe is logged after each.
+	 */
+	void OSDevQuickSwitch(UWorld* World, const FString& Directory)
+	{
+		OSDevReportQuickSwitchGroups(World);
+		const TSubclassOf<UFGRecipe> Recipe = OSDevFindPieceRecipe(TEXT("Freight"));
+		UFGBuildGunStateBuild* Build = OSDevBuildState(World);
+		if (!Recipe || !Build || !Build->GetBuildGun())
+		{
+			OSDevReport(*GLog, TEXT("BUILDMENU quick switch FAIL: no freight base recipe or build gun"));
+			return;
+		}
+		Build->GetBuildGun()->GotoBuildState(Recipe);
+		TSharedRef<TSet<FString>> Seen = MakeShared<TSet<FString>>();
+		const auto At = [World](float Seconds, TFunction<void()> Step)
+		{
+			FTimerHandle Handle;
+			World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, MoveTemp(Step)), Seconds, false);
+		};
+		const auto Press = [World](float Hold)
+		{
+			const FKey Key = OSDevQuickSwitchKey(World);
+			OSDevReport(*GLog, FString::Printf(TEXT("BUILDMENU quick switch key %s held %.1f s with %s"), *Key.ToString(), Hold, *OSDevActiveRecipeName(World)));
+			// Through the controller, as TestHelper's own runner does. TestHelper.Key needs TestHelper dev.8 or newer.
+			APlayerController* Controller = World->GetFirstPlayerController();
+			if (Key.IsValid() && Controller)
+			{
+				Controller->ConsoleCommand(FString::Printf(TEXT("TestHelper.Key %s %.1f"), *Key.ToString(), Hold), true);
+			}
+		};
+		const auto Note = [World, Seen](const TCHAR* When)
+		{
+			const FString Name = OSDevActiveRecipeName(World);
+			Seen->Add(Name);
+			OSDevReport(*GLog, FString::Printf(TEXT("BUILDMENU quick switch %s: %s"), When, *Name));
+		};
+		const auto Shoot = [Directory](int32 Index)
+		{
+			const FString File = FPaths::Combine(Directory, FString::Printf(TEXT("BuildMenu_%02d.png"), Index));
+			FScreenshotRequest::RequestScreenshot(File, true, false);
+			OSDevReport(*GLog, FString::Printf(TEXT("BUILDMENU screenshot requested: %s"), *File));
+		};
+		At(2.0f, [Press, Note]() { Note(TEXT("before")); Press(3.0f); });
+		At(4.0f, [Shoot]() { Shoot(3); });
+		At(6.0f, [Press, Note]() { Note(TEXT("after the hold")); Press(0.1f); });
+		At(7.5f, [Press, Note]() { Note(TEXT("after tap 1")); Press(0.1f); });
+		At(9.0f, [Note, Shoot, Seen]()
+		{
+			Note(TEXT("after tap 2"));
+			Shoot(4);
+			bool bOurs = true;
+			for (const FString& Name : *Seen)
+			{
+				bOurs &= Name.StartsWith(TEXT("Recipe_OS_Freight"));
+			}
+			OSDevReport(*GLog, FString::Printf(TEXT("BUILDMENU quick switch key %s: %d different freight bases in the build gun"),
+				bOurs && Seen->Num() > 1 ? TEXT("PASS") : TEXT("FAIL"), Seen->Num()));
+		});
+	}
+
+	/**
+	 * Opens the build menu on the Open Stations tab and takes screenshots with
+	 * the UI (BuildMenu_00..02.png in -OpenStationsShotDir; the last after the test scrolls the list). The train schematics are given first; ours unlock with them.
+	 * The menu opens on the build state's last focused category, so that is set to our tab before opening.
+	 */
+	void OSDevBuildMenu(UWorld* World)
+	{
+		OSDevUnlockTrains(World, *GLog);
+		FTimerHandle Handle;
+		World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [World]()
+		{
+			APlayerController* Controller = World->GetFirstPlayerController();
+			AFGCharacterPlayer* Player = Controller ? Cast<AFGCharacterPlayer>(Controller->GetPawn()) : nullptr;
+			AFGRecipeManager* Recipes = AFGRecipeManager::Get(World);
+			int32 Ours = 0;
+			if (Recipes)
+			{
+				for (const TSubclassOf<UFGRecipe>& Recipe : Recipes->GetAllAvailableRecipes())
+				{
+					Ours += Recipe && Recipe->GetName().StartsWith(TEXT("Recipe_OS_")) ? 1 : 0;
+				}
+			}
+			UClass* OurTab = LoadClass<UFGBuildCategory>(nullptr, TEXT("/OpenStations/Buildable/Menu/BC_OpenStations.BC_OpenStations_C"));
+			AFGBuildGun* Gun = Player ? Player->GetBuildGun() : nullptr;
+			UFGBuildGunStateBuild* Build = Gun ? Cast<UFGBuildGunStateBuild>(Gun->GetBuildGunStateFor(EBuildGunState::BGS_BUILD)) : nullptr;
+			if (Build && OurTab)
+			{
+				Build->mLastFocusedCategory = OurTab;
+			}
+			OSDevReport(*GLog, FString::Printf(TEXT("BUILDMENU: %d Open Stations recipes available; category %s; opening the menu"),
+				Ours, Build && OurTab ? TEXT("set to Open Stations") : TEXT("NOT SET")));
+			if (!Player)
+			{
+				OSDevReport(*GLog, TEXT("BUILDMENU FAIL: no player"));
+				UE_LOG(LogOpenStations, Log, TEXT("OPENSTATIONS BUILDMENU DONE"));
+				return;
+			}
+			Player->EquipBuildGunAndGoToMenuState();
+			FString Directory;
+			if (!FParse::Value(FCommandLine::Get(), TEXT("-OpenStationsShotDir="), Directory))
+			{
+				Directory = FPaths::ProjectSavedDir() / TEXT("Screenshots");
+			}
+			// Shots 4 and 8 s after opening (the menu animates in, icons load after it opens); the test scrolls the list
+			// down at 10 s (TestHelper.Wheel), and the shot at 13 s shows the rest of the Open Stations entries.
+			const float ShotTimes[] = { 4.0f, 8.0f, 13.0f };
+			for (int32 Index = 0; Index < UE_ARRAY_COUNT(ShotTimes); ++Index)
+			{
+				FTimerHandle Shot;
+				World->GetTimerManager().SetTimer(Shot, FTimerDelegate::CreateWeakLambda(World, [Directory, Index]()
+				{
+					const FString File = FPaths::Combine(Directory, FString::Printf(TEXT("BuildMenu_%02d.png"), Index));
+					FScreenshotRequest::RequestScreenshot(File, true, false);
+					OSDevReport(*GLog, FString::Printf(TEXT("BUILDMENU screenshot requested: %s"), *File));
+				}), ShotTimes[Index], false);
+			}
+			FTimerHandle Quick;
+			World->GetTimerManager().SetTimer(Quick, FTimerDelegate::CreateWeakLambda(World, [World, Directory]()
+			{
+				OSDevQuickSwitch(World, Directory);
+			}), 15.0f, false);
+			FTimerHandle Done;
+			World->GetTimerManager().SetTimer(Done, FTimerDelegate::CreateWeakLambda(World, []()
+			{
+				UE_LOG(LogOpenStations, Log, TEXT("OPENSTATIONS BUILDMENU DONE"));
+			}), 30.0f, false);
+		}), 4.0f, false);
 	}
 
 	// ---- The port hookup test (-OpenStationsDevPortHookup): belts, lifts and pipes onto every port, then flow ----
@@ -5007,8 +6221,78 @@ void OpenStations::Dev::OnClientWorldReady(UWorld* World)
 	}
 }
 
+namespace
+{
+	/**
+	 * Per-frame docking log (dev builds, any world): after all actors have ticked, i.e. what this frame draws, one
+	 * DOCKFRAME line per cargo base with a slide whenever its state changes: the platform's docking status, the docked car's
+	 * container (vanilla's visible flag, our bHiddenInGame), the car's own mesh hidden, and the slide's box / car copy.
+	 * Shows which frame leaves the car with no container drawn and who catches up when. At most 800 lines per world.
+	 */
+	void OSDevInstallDockFrameLog(UWorld* World)
+	{
+		struct FState
+		{
+			TMap<TWeakObjectPtr<AFGBuildableTrainPlatformCargo>, FString> Last;
+			int32 Lines = 0;
+		};
+		TSharedRef<FState> State = MakeShared<FState>();
+		FWorldDelegates::OnWorldPostActorTick.AddLambda([WeakWorld = TWeakObjectPtr<UWorld>(World), State](UWorld* Ticked, ELevelTick, float)
+		{
+			if (Ticked != WeakWorld.Get() || State->Lines >= 800)
+			{
+				return;
+			}
+			for (TActorIterator<AFGBuildableTrainPlatformCargo> It(Ticked); It; ++It)
+			{
+				const UOSCargoSlideComponent* Slide = It->FindComponentByClass<UOSCargoSlideComponent>();
+				if (!Slide)
+				{
+					continue;
+				}
+				const AFGFreightWagon* Wagon = Cast<AFGFreightWagon>(It->GetDockedActor());
+				FString Car = TEXT("no car");
+				if (Wagon)
+				{
+					const UStaticMeshComponent* Cargo = nullptr;
+					for (UActorComponent* Component : Wagon->GetComponents())
+					{
+						if (Component->GetFName() == AFGFreightWagon::CargoMeshComponentName)
+						{
+							Cargo = Cast<UStaticMeshComponent>(Component);
+						}
+					}
+					const USkeletalMeshComponent* Body = Wagon->FindComponentByClass<USkeletalMeshComponent>();
+					// The car body's world position too (to the cm): a train that jumps shows as a line per frame.
+					const FVector At = Body ? Body->GetComponentLocation() : Wagon->GetActorLocation();
+					// Render side: a container that is "visible" but has no scene proxy (or a render state about to be rebuilt) is
+					// not drawn this frame; the engine can hold a new proxy back until its shaders are ready.
+					const UMaterialInterface* Material = Cargo ? Cargo->GetMaterial(0) : nullptr;
+					Car = FString::Printf(TEXT("car %s at (%.0f, %.0f, %.0f) cargo vis %d hid %d drawn %d proxy %d dirty %d mesh %s mat %s (%s), car body hid %d"),
+						*Wagon->GetName(), At.X, At.Y, At.Z, Cargo && Cargo->GetVisibleFlag() ? 1 : 0, Cargo && Cargo->bHiddenInGame ? 1 : 0,
+						Cargo && Cargo->GetVisibleFlag() && !Cargo->bHiddenInGame ? 1 : 0, Cargo && Cargo->SceneProxy ? 1 : 0,
+						Cargo && Cargo->IsRenderStateDirty() ? 1 : 0, Cargo ? *GetNameSafe(Cargo->GetStaticMesh()) : TEXT("-"),
+						*GetNameSafe(Material), Material ? *Material->GetClass()->GetName() : TEXT("-"), Body && Body->bHiddenInGame ? 1 : 0);
+				}
+				const FString Line = FString::Printf(TEXT("status %d, %s | %s"), static_cast<int32>(It->GetDockingStatus()), *Car, *Slide->DevVisualState());
+				FString& Last = State->Last.FindOrAdd(*It);
+				if (Line != Last)
+				{
+					Last = Line;
+					++State->Lines;
+					UE_LOG(LogOpenStations, Log, TEXT("[Dev] DOCKFRAME f%llu %s: %s"), static_cast<unsigned long long>(GFrameCounter), *It->GetName(), *Line);
+				}
+			}
+		});
+	}
+}
+
 void OpenStations::Dev::OnWorldReady(UWorld* World)
 {
+	if (World && World->GetNetMode() != NM_Client)
+	{
+		OSDevInstallDockFrameLog(World);
+	}
 	if (World && World->GetNetMode() != NM_Client && FParse::Param(FCommandLine::Get(), TEXT("OpenStationsDevReloadCheck")))
 	{
 		// The reload round trip's phase 2: once the loaded save has settled (the bases' next-tick port hole pass included).
@@ -5046,7 +6330,10 @@ void OpenStations::Dev::OnWorldReady(UWorld* World)
 	const bool bPortLook = FParse::Param(FCommandLine::Get(), TEXT("OpenStationsDevPortLook"));
 	const bool bHookup = FParse::Param(FCommandLine::Get(), TEXT("OpenStationsDevPortHookup"));
 	const bool bHoloLook = FParse::Param(FCommandLine::Get(), TEXT("OpenStationsDevHoloLook"));
-	if (!World || World->GetNetMode() == NM_Client || (!bFilm && !bPortLook && !bHookup && !bHoloLook && !FParse::Param(FCommandLine::Get(), TEXT("OpenStationsDevShowcase"))))
+	const bool bIcons = FParse::Param(FCommandLine::Get(), TEXT("OpenStationsDevIcons"));
+	const bool bBuildMenu = FParse::Param(FCommandLine::Get(), TEXT("OpenStationsDevBuildMenu"));
+	if (!World || World->GetNetMode() == NM_Client
+		|| (!bFilm && !bPortLook && !bHookup && !bHoloLook && !bIcons && !bBuildMenu && !FParse::Param(FCommandLine::Get(), TEXT("OpenStationsDevShowcase"))))
 	{
 		return;
 	}
@@ -5058,12 +6345,13 @@ void OpenStations::Dev::OnWorldReady(UWorld* World)
 	bRan = true;
 	// Give the save time to settle (players spawn, managers finish loading) before building.
 	FTimerHandle Handle;
-	World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [World, bFilm, bPortLook, bHookup, bHoloLook]()
+	World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [World, bFilm, bPortLook, bHookup, bHoloLook, bIcons, bBuildMenu]()
 	{
-		bFilm ? OSDevFilm(World) : bPortLook ? OSDevPortLook(World) : bHookup ? OSDevPortHookup(World) : bHoloLook ? OSDevHoloLook(World) : OSDevShowcase(World);
+		bFilm ? OSDevFilm(World) : bPortLook ? OSDevPortLook(World) : bHookup ? OSDevPortHookup(World) : bHoloLook ? OSDevHoloLook(World)
+			: bIcons ? OSDevIcons(World) : bBuildMenu ? OSDevBuildMenu(World) : OSDevShowcase(World);
 	}), 15.0f, false);
 	UE_LOG(LogOpenStations, Log, TEXT("[Dev] %s scheduled in 15 s"), bFilm ? TEXT("Film") : bPortLook ? TEXT("Port look") : bHookup ? TEXT("Port hookup")
-		: bHoloLook ? TEXT("Hologram look") : TEXT("Showcase"));
+		: bHoloLook ? TEXT("Hologram look") : bIcons ? TEXT("Icons") : bBuildMenu ? TEXT("Build menu") : TEXT("Showcase"));
 }
 
 #else

@@ -8,7 +8,7 @@ public class OpenStations : ModuleRules
 		CppStandard = CppStandardVersion.Cpp20;
 
 		// Development-only console commands and test flags (OpenStations.Dev.*, -OpenStationsDev*).
-		// Must be false for release builds; Tools/package_release.ps1 refuses to package otherwise.
+		// Must be false for release builds; Tools/build.ps1 -Release refuses to build otherwise.
 		const bool bDevCommands = false;
 		PrivateDefinitions.Add("OPENSTATIONS_DEV_COMMANDS=" + (bDevCommands ? "1" : "0"));
 

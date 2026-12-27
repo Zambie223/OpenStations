@@ -9,6 +9,7 @@
 #include "OSAttachmentPointTypes.h"
 #include "OSCargoSlideComponent.h"
 #include "OSCraneDrive.h"
+#include "OSLoaderSounds.h"
 #include "OSPieceRegistry.h"
 #include "OSPortHole.h"
 #include "OSStationPiece.h"
@@ -27,7 +28,11 @@
 #include "Camera/CameraComponent.h"
 #include "Components/LightComponent.h"
 #include "Configuration/Properties/ConfigPropertyBool.h"
+#include "Containers/Ticker.h"
+#include "FGBlueprintFunctionLibrary.h"
 #include "FGFreightWagon.h"
+#include "FGGameInstance.h"
+#include "FGGameMode.h"
 #include "FGGameState.h"
 #include "FGLocomotive.h"
 #include "FGRailroadVehicle.h"
@@ -56,6 +61,9 @@
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "UObject/UObjectIterator.h"
+#include "FGAnimNotify_AutoAkEvent.h"
+#include "Buildables/Animation/FGFAnimInstanceFactory.h"
+#include "Patching/NativeHookManager.h"
 #include "Equipment/FGBuildGunBuild.h"
 #include "Equipment/FGBuildGun.h"
 #include "FGBuildableSubsystem.h"
@@ -71,6 +79,7 @@
 #include "FGPipeConnectionComponent.h"
 #include "FGPipeNetwork.h"
 #include "FGPipeSubsystem.h"
+#include "FGRailroadTimeTable.h"
 #include "Buildables/FGBuildableConveyorBase.h"
 #include "Buildables/FGBuildablePipeline.h"
 #include "Buildables/FGBuildablePipeReservoir.h"
@@ -505,6 +514,8 @@ namespace
 		int32 Try = 0;
 		/** FOSDevTarget::ExtraScroll applied (once per job). */
 		bool bScrollApplied = false;
+		/** Shots that slipped through a seam of the floor (no hit at all): not counted as tries, each moves the aim 13 cm. */
+		int32 FloorMisses = 0;
 	};
 
 	void OSDevGunTry(UWorld* World, TSharedRef<FOSDevGunJob> Job);
@@ -595,8 +606,8 @@ namespace
 			Job->Done(nullptr);
 			return;
 		}
-		const FVector Target = Aim.Point;
-		const FVector Stand = OSDevStandPoint(Aim, Job->Try);
+		const FVector Target = Aim.Point + FVector(13.0, 13.0, 0.0) * Job->FloorMisses;
+		const FVector Stand = OSDevStandPoint(Aim, Job->Try) + (Target - Aim.Point);
 		if (UCharacterMovementComponent* Movement = Player->GetCharacterMovement())
 		{
 			Movement->SetMovementMode(MOVE_Flying); // dev harness only: hold the stand point in the air
@@ -655,6 +666,40 @@ namespace
 					*Job->Label, Job->Try, *OSDevVec(Target), *GetNameSafe(Hit.GetActor()), *GetNameSafe(Hit.GetComponent()),
 					Hit.bBlockingHit ? *OSDevVec(Hit.ImpactPoint) : TEXT("-"), *GetNameSafe(Hologram),
 					Hologram ? *OSDevVec(Hologram->GetActorLocation()) : TEXT("-"), *OSDevDisqualifiers(Hologram)));
+				// Nothing hit at all, on a floor that is there: the shot runs along the seam between two foundation tiles and
+				// slips through (dev148, dev166, dev169: three tries, PITCH not built; the straight-down ray finds nothing
+				// either). A ball dropped there says whether a player would stand; the next shot aims beside the seam (the
+				// hologram snaps to 1 m, so it lands in the same place).
+				if (!Hit.bBlockingHit && Job->FloorMisses < 3)
+				{
+					++Job->FloorMisses;
+					const FVector Up(0.0, 0.0, 300.0);
+					const FCollisionQueryParams Params(FName(TEXT("OSDevFloor")), false, P);
+					FHitResult Ray, Ball;
+					const bool bRay = World->LineTraceSingleByChannel(Ray, Target + Up, Target - Up, ECC_Visibility, Params);
+					const bool bBall = World->SweepSingleByChannel(Ball, Target + Up, Target - Up, FQuat::Identity, ECC_Pawn, FCollisionShape::MakeSphere(10.0f), Params);
+					FString Tiles;
+					if (AFGLightweightBuildableSubsystem* Lightweights = AFGLightweightBuildableSubsystem::Get(World))
+					{
+						for (const auto& Class : Lightweights->GetAllLightweightBuildableInstances())
+						{
+							for (const FRuntimeBuildableInstanceData& Instance : Class.Value)
+							{
+								const FVector Off = Instance.Transform.GetLocation() - Target;
+								if (Instance.Handles.Num() > 0 && FMath::Abs(Off.X) < 401.0 && FMath::Abs(Off.Y) < 401.0 && FMath::Abs(Off.Z) < 300.0)
+								{
+									Tiles += FString::Printf(TEXT(" %s"), *OSDevVec(Off));
+								}
+							}
+						}
+					}
+					OSDevReport(*GLog, FString::Printf(TEXT("Build %s: floor miss %d; straight down: ray %s, 10 cm ball %s; tiles there (centre from the target):%s"),
+						*Job->Label, Job->FloorMisses, bRay ? TEXT("hits") : TEXT("nothing"),
+						bBall ? *FString::Printf(TEXT("lands on %s at Z %.1f"), *GetNameSafe(Ball.GetActor()), Ball.ImpactPoint.Z) : TEXT("nothing"),
+						Tiles.IsEmpty() ? TEXT(" none") : *Tiles));
+					OSDevGunTry(World, Job);
+					return;
+				}
 				// Don't fire at the wrong thing: a build there would say nothing about the piece under test.
 				if (Aim.Expected.IsValid() && Hit.GetActor() != Aim.Expected.Get())
 				{
@@ -1149,7 +1194,8 @@ namespace
 
 	/**
 	 * LADDER: the player climbs Piece's tallest active ladder the way a player does: stands at its foot facing it and pushes
-	 * forward for Seconds, looking up. Passes when vanilla's ladder took the player (CMM_Ladder) and they rose MinRise.
+	 * forward for Seconds, looking up. Passes when vanilla's ladder took the player (CMM_Ladder), they rose MinRise and got
+	 * off at the top: past the ladder, with their feet above its end.
 	 */
 	void OSDevClimbTest(UWorld* World, AFGBuildable* Piece, const double MinRise, const float Seconds, TFunction<void()> Done)
 	{
@@ -1165,7 +1211,7 @@ namespace
 			{
 				++Ladders;
 				if (Candidate->GetCollisionEnabled() != ECollisionEnabled::NoCollision
-					&& (!Ladder || Candidate->GetScaledBoxExtent().Z > Ladder->GetScaledBoxExtent().Z))
+					&& (!Ladder || Candidate->GetScaledBoxExtent().Z >= Ladder->GetScaledBoxExtent().Z))
 				{
 					Ladder = Candidate;
 				}
@@ -1225,7 +1271,7 @@ namespace
 				*GetNameSafe(Piece), *Ladder->GetName(), *Ladder->mClimbDirection.ToCompactString(), *Ladder->mWallDirection.ToCompactString(),
 				Ladder->mClimbableLookAngle, Ladder->mEndClimbingLookAngle, *Extent.ToCompactString(), Radius, HalfHeight, *FString::Join(Behind, TEXT("; ")));
 		}
-		struct FClimb { double StartZ = 0.0; double MaxZ = -1e9; bool bOnLadder = false; bool bOurs = false; bool bWasClimbing = false; int32 Ticks = 0; FDelegateHandle Input; };
+		struct FClimb { double StartZ = 0.0; double MaxZ = -1e9; bool bOnLadder = false; bool bOurs = false; bool bOff = false; bool bWasClimbing = false; int32 Ticks = 0; FDelegateHandle Input; };
 		TSharedRef<FClimb> Climb = MakeShared<FClimb>();
 		TSharedRef<FTimerHandle> Handle = MakeShared<FTimerHandle>();
 		// 1 s for the teleport to settle, then Seconds of input on every frame, with the bookkeeping at 50 Hz.
@@ -1273,15 +1319,19 @@ namespace
 				Climb->bOnLadder |= bClimbing;
 				Climb->bOurs |= Movement->GetOnLadder() == Ladder;
 				Climb->MaxZ = FMath::Max(Climb->MaxZ, Player->GetActorLocation().Z);
+				// The box ends ~20 cm above the floor it leads to; past it by a capsule and a half.
+				const FVector Past = Player->GetActorLocation() - Ladder->GetComponentLocation();
+				Climb->bOff |= !bClimbing && (Past | Wall) >= 100.0
+					&& Past.Z - Player->GetSimpleCollisionHalfHeight() >= Ladder->GetScaledBoxExtent().Z - 40.0;
 				if (++Climb->Ticks < FMath::RoundToInt(Seconds * 50.f))
 				{
 					return;
 				}
 				const double Rise = Climb->MaxZ - Climb->StartZ;
-				const bool bPass = Climb->bOnLadder && Climb->bOurs && Rise >= MinRise;
-				const FString Line = FString::Printf(TEXT("LADDER %s %s: %s, climbing %d (our ladder %d), rose %.0f cm (wanted %.0f), stood at %s, now %s; box at %s, extent %s, wall %s, collision %d; kit %s"),
+				const bool bPass = Climb->bOnLadder && Climb->bOurs && Climb->bOff && Rise >= MinRise;
+				const FString Line = FString::Printf(TEXT("LADDER %s %s: %s, climbing %d (our ladder %d), rose %.0f cm (wanted %.0f), got off at the top %d, stood at %s, now %s; box at %s, extent %s, wall %s, collision %d; kit %s"),
 					*GetNameSafe(Piece), bPass ? TEXT("PASS") : TEXT("FAIL"), *Ladder->GetName(), Climb->bOnLadder ? 1 : 0, Climb->bOurs ? 1 : 0,
-					Rise, MinRise, *Stand.ToCompactString(), *Player->GetActorLocation().ToCompactString(),
+					Rise, MinRise, Climb->bOff ? 1 : 0, *Stand.ToCompactString(), *Player->GetActorLocation().ToCompactString(),
 					*Ladder->GetComponentLocation().ToCompactString(), *Ladder->GetScaledBoxExtent().ToCompactString(), *Wall.ToCompactString(),
 					static_cast<int32>(Ladder->GetCollisionEnabled()),
 					Cast<AOSStationPiece>(Piece) ? *Cast<AOSStationPiece>(Piece)->GetAppliedKitTag().ToString() : TEXT("-"));
@@ -1748,6 +1798,57 @@ namespace
 		Build(TEXT("Gantry_Freight"), OSDevSlotAim([ChainB]() { return ChainB->IsValidIndex(0) ? (*ChainB)[0] : nullptr; }, UOSAttach_BaseGantrySlot::StaticClass(), 0), Ignore);
 		CheckPair(TEXT("gantry built in front of a base"), [Behind]() { return *Behind; }, TEXT("Build_OS_Gantry_Freight_C"));
 		Shot(bPair, { ChainBAt + FVector(0.0, -400.0, 1850.0), FVector(-2500.0, -3500.0, 1200.0) });
+		// Station Gantries back to back on cargo bases: a station aimed at chain B's freight base's deck, then at its fluid
+		// base's, goes 8 m behind each, turned around; then a Station Gantry on the cargo base: the mod adds the matching
+		// one on the station. The cargo base's gantry faces +Y, so it shows the other half (the crane-kit far half,
+		// Gantry_Station_C_Far); HALVES below checks the halves, the shots show the join.
+		// The third pair is Fluid-style, on chain B's unloading fluid base.
+		for (const int32 CargoIndex : { 1, 2, 3 })
+		{
+			const TCHAR* const Style = CargoIndex == 3 ? TEXT("Gantry_Fluid") : TEXT("Gantry_Station");
+			TSharedRef<AFGBuildable*> CargoPartner = MakeShared<AFGBuildable*>(nullptr);
+			Build(TEXT("Station"), [ChainB, CargoIndex](FOSDevTarget& Out)
+			{
+				if (!ChainB->IsValidIndex(CargoIndex) || !(*ChainB)[CargoIndex])
+				{
+					return false;
+				}
+				// Nearer the middle than the station pairs' aim: from above, the ray meets the cargo block's roof (~7.6 m over
+				// the deck) first, ~3 m toward the stand (-X) and ~0.6 m to +Y; dev155 aimed at X -400 and hit X -700, outside
+				// the same-hand snap window (|X| <= 600, deck Y <= 700), so vanilla chaining took over and encroached.
+				Out.Point = (*ChainB)[CargoIndex]->GetActorTransform().TransformPosition(FVector(200.0, 500.0, 101.0));
+				Out.Expected = (*ChainB)[CargoIndex];
+				OSDevPairAimFromAbove(Out, (*ChainB)[CargoIndex]);
+				return true;
+			}, [CargoPartner](AFGBuildable* Built) { *CargoPartner = Built; });
+			Step([ChainB, CargoIndex, CargoPartner](TFunction<void()> Next)
+			{
+				const AFGBuildable* Target = ChainB->IsValidIndex(CargoIndex) ? (*ChainB)[CargoIndex] : nullptr;
+				const AFGBuildable* Made = *CargoPartner;
+				if (Target && Made)
+				{
+					const FVector Local = Target->GetActorTransform().InverseTransformPosition(Made->GetActorLocation());
+					const double Turn = FMath::Abs(FRotator::NormalizeAxis(Made->GetActorRotation().Yaw - Target->GetActorRotation().Yaw));
+					const bool bPass = FMath::Abs(Local.X) < 5.0 && FMath::Abs(Local.Y + 800.0) < 5.0 && FMath::Abs(Local.Z) < 5.0 && FMath::Abs(Turn - 180.0) < 1.0;
+					OSDevReport(*GLog, FString::Printf(TEXT("B2B station behind %s %s: %s at %s, turned %.1f"), *Target->GetName(), bPass ? TEXT("PASS") : TEXT("FAIL"),
+						*Made->GetName(), *OSDevVec(Local), Turn));
+				}
+				else
+				{
+					OSDevReport(*GLog, FString::Printf(TEXT("B2B station behind chain B base %d FAIL: not built"), CargoIndex));
+				}
+				Next();
+			});
+			GiveGantryCost(Style);
+			Build(Style, OSDevSlotAim([ChainB, CargoIndex]() { return ChainB->IsValidIndex(CargoIndex) ? (*ChainB)[CargoIndex] : nullptr; },
+				UOSAttach_BaseGantrySlot::StaticClass(), 0), Ignore);
+			CheckPair(CargoIndex == 1 ? TEXT("station gantry on a freight base") : CargoIndex == 2 ? TEXT("station gantry on a fluid base") : TEXT("fluid gantry on a fluid base"),
+				[CargoPartner]() { return *CargoPartner; }, CargoIndex == 3 ? TEXT("Build_OS_Gantry_Fluid_C") : TEXT("Build_OS_Gantry_Station_C"));
+		}
+		// A Station Gantry with nothing behind it, on chain B's last base: it must show its beam end (BEAMEND below).
+		TSharedRef<AFGBuildable*> LoneStyle = MakeShared<AFGBuildable*>(nullptr);
+		Build(TEXT("Gantry_Station"), OSDevSlotAim([ChainB]() { return ChainB->IsValidIndex(4) ? (*ChainB)[4] : nullptr; }, UOSAttach_BaseGantrySlot::StaticClass(), 0),
+			[LoneStyle](AFGBuildable* Built) { *LoneStyle = Built; });
 		// No steel: a station back to back with the lone mirrored one, then a gantry on the lone one with no extra steel in
 		// the inventory (the build itself uses up what the test gives for it): the partner is free, so it's built anyway.
 		TSharedRef<AFGBuildable*> LoneBehind = MakeShared<AFGBuildable*>(nullptr);
@@ -1805,14 +1906,26 @@ namespace
 		});
 		// Climb the narrow catwalk's ladder from the ground behind the base, up its back wall to the floor (base Z 1400).
 		Step([World, CraneWalkway](TFunction<void()> Next) { OSDevClimbTest(World, *CraneWalkway, 1150.0, 10.0f, Next); });
+		// And the wide catwalk on a cargo base (kit set OSKit_C), on the lone Station Gantry: its ladder up the base's back.
+		TSharedRef<AFGBuildable*> WideWalkway = MakeShared<AFGBuildable*>(nullptr);
+		Build(TEXT("Walkway"), OSDevSlotAim([LoneStyle]() { return *LoneStyle; }, UOSAttach_GantryTopSlot::StaticClass(), 0),
+			[WideWalkway](AFGBuildable* Built) { *WideWalkway = Built; });
+		Step([World, WideWalkway](TFunction<void()> Next)
+		{
+			const AOSStationPiece* Piece = Cast<AOSStationPiece>(*WideWalkway);
+			const FName Kit = Piece ? Piece->GetAppliedKitTag() : NAME_None;
+			OSDevReport(*GLog, FString::Printf(TEXT("CATWALK %s: walkway %s on a station gantry over a cargo base, kit set %s"),
+				Kit == FName(TEXT("OSKit_C")) ? TEXT("PASS") : TEXT("FAIL"), *GetNameSafe(Piece), *Kit.ToString()));
+			OSDevClimbTest(World, *WideWalkway, 550.0, 10.0f, Next);
+		});
 		// Beam ends: hidden where a partner's beam meets (chain A's station) or a span continues it (freight, empty), shown on
 		// the lone fluid gantry only. The lone mirrored station's meets its free partner now (when partners were charged, the partner
 		// wasn't built when the player had no steel, and its beam end showed).
 		bOn = bPair;
-		Step([World, Plan, Lone](TFunction<void()> Next)
+		Step([World, Plan, Lone, LoneStyle](TFunction<void()> Next)
 		{
 			FTimerHandle Handle;
-			World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [World, Plan, Lone, Next]()
+			World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [World, Plan, Lone, LoneStyle, Next]()
 			{
 				TArray<TPair<AFGBuildable*, bool>> Expected;
 				for (const TPair<int32, bool>& Want : { TPair<int32, bool>(0, false), TPair<int32, bool>(1, false), TPair<int32, bool>(2, true), TPair<int32, bool>(3, false) })
@@ -1825,6 +1938,7 @@ namespace
 					Registry->GetGantriesOn(*Lone, OnLone);
 				}
 				Expected.Emplace(OnLone.Num() > 0 ? OnLone[0] : nullptr, false);
+				Expected.Emplace(*LoneStyle, true);
 				for (const TPair<AFGBuildable*, bool>& Want : Expected)
 				{
 					const AOSStationPiece* Gantry = Cast<AOSStationPiece>(Want.Key);
@@ -1869,6 +1983,15 @@ namespace
 		// bases and side ports) from above its +Y side (the ports' side), over chain A's gantries: shot 16.
 		Shot(bVertical, { Origin + FVector(2400.0, -3800.0, 0.0), FVector(-1800.0, -2600.0, 3200.0) });
 		Shot(bVertical, { Origin + FVector(2400.0, -3000.0, 700.0), FVector(-1800.0, 2000.0, 3000.0) });
+		// Station Gantries back to back on chain B's freight and fluid bases (built with the pair group): where each pair's
+		// beams meet (base Y -400), close from above, then both pairs from above the partner stations' side (last, so the
+		// others keep their numbers).
+		Shot(bPair, { ChainBAt + FVector(1600.0, -400.0, 1900.0), FVector(-1150.0, -650.0, 800.0) });
+		Shot(bPair, { ChainBAt + FVector(3200.0, -400.0, 1900.0), FVector(-1150.0, -650.0, 800.0) });
+		Shot(bPair, { ChainBAt + FVector(2400.0, -400.0, 1500.0), FVector(-1500.0, -3500.0, 1500.0) });
+		// The Fluid-style pair's join, and the lone Station Gantry's beam end next to it.
+		Shot(bPair, { ChainBAt + FVector(4800.0, -400.0, 1900.0), FVector(-1150.0, -650.0, 800.0) });
+		Shot(bPair, { ChainBAt + FVector(6400.0, -300.0, 1800.0), FVector(1000.0, -1100.0, 500.0) });
 		OSDevRunPlan(World, Plan);
 	}
 
@@ -2255,6 +2378,11 @@ namespace
 		bool bCheatBefore = false;
 		bool bCheatSet = false;
 		bool bDocked = false;
+		/** -OpenStationsCarShift=<cm>: how far toward the platforms the train is built from where a train stops (100: 91 off
+		 * the middle; the game docks up to 150 off, AFGTrain::UpdateReadyToDock). */
+		double CarShift = 100.0;
+		/** -OpenStationsSelfDrive: built 7 m back, the train drives itself in by a timetable and docks by itself. */
+		bool bSelfDrive = false;
 		double Started = 0.0;
 		double LastLogged = 0.0;
 		FString LastState;
@@ -2317,8 +2445,81 @@ namespace
 		return FString::Join(Parts, TEXT(", "));
 	}
 
+	/**
+	 * "LANE <base> PASS/FAIL (<When>)": at rest, no part of a cargo base's loader or crane stands where a train drives (the
+	 * bases' own train envelope: |Y| up to 290, from the rails to 8 m). On under-track bases also the control: the same
+	 * check with the puller masts raised must find them, or it proves nothing.
+	 */
+	void OSDevCheckLane(const TArray<TWeakObjectPtr<AFGBuildable>>& Bases, const TCHAR* When)
+	{
+		// 2.5 m past the base's ends too: an under-track pit (and its masts) moves up to 1.5 m with a car that stopped off the
+		// middle (dev167: after such a train the control found half the masts).
+		const FBox Lane(FVector(-OpenStations::BaseHalfLength - 250.0, -OpenStations::DeckBackEdge, 1.0),
+			FVector(OpenStations::BaseHalfLength + 250.0, OpenStations::DeckBackEdge, OpenStations::TrackClearanceHeight - 1.0));
+		int32 Checked = 0, Passed = 0;
+		for (const TWeakObjectPtr<AFGBuildable>& Weak : Bases)
+		{
+			const AFGBuildableTrainPlatformCargo* Cargo = Cast<AFGBuildableTrainPlatformCargo>(Weak.Get());
+			UOSCargoSlideComponent* Slide = Cargo ? Cargo->FindComponentByClass<UOSCargoSlideComponent>() : nullptr;
+			if (!Slide)
+			{
+				continue;
+			}
+			TArray<FString> Found = Slide->DevPartsIn(Lane);
+			// The crane (vanilla's skeleton) by its bones: its bounds span the whole track.
+			TInlineComponentArray<USkeletalMeshComponent*> Skeletons(Cargo);
+			for (const USkeletalMeshComponent* Skeleton : Skeletons)
+			{
+				for (int32 Bone = 0; Skeleton->IsVisible() && Bone < Skeleton->GetNumBones(); ++Bone)
+				{
+					const FName Name = Skeleton->GetBoneName(Bone);
+					const FVector At = Cargo->GetActorTransform().InverseTransformPosition(Skeleton->GetBoneLocation(Name));
+					if (Bone > 0 && Lane.IsInside(At))
+					{
+						Found.Add(FString::Printf(TEXT("crane bone %s at %s"), *Name.ToString(), *OSDevVec(At)));
+					}
+				}
+			}
+			const int32 Control = Slide->DevRaisedMastPartsIn(Lane);
+			const bool bUnder = Slide->GetKind() == EOSCargoLoaderKind::Under;
+			const bool bPass = Found.Num() == 0 && !Slide->IsCycling() && Slide->DevHasLoader() && (!bUnder || Control >= 8);   // 4 parts a mast
+			OSDevReport(*GLog, FString::Printf(TEXT("LANE %s %s (%s): %d part(s) in the train's way, loader %d, moving %d%s%s%s"), *Cargo->GetClass()->GetName(),
+				bPass ? TEXT("PASS") : TEXT("FAIL"), When, Found.Num(), Slide->DevHasLoader() ? 1 : 0, Slide->IsCycling() ? 1 : 0,
+				bUnder ? *FString::Printf(TEXT(", control with masts raised finds %d"), Control) : TEXT(""), Found.Num() > 0 ? TEXT(": ") : TEXT(""),
+				*FString::Join(Found, TEXT("; "))));
+			++Checked;
+			Passed += bPass ? 1 : 0;
+		}
+		OSDevReport(*GLog, FString::Printf(TEXT("LANE DONE (%s): %d of %d bases passed"), When, Passed, Checked));
+	}
+
+	/**
+	 * "DOCK <base> PASS/FAIL": how far off the base's middle the docked car stands along the track. The game docks a train
+	 * only within 150 cm of the stop (AFGTrain::UpdateReadyToDock), and the cars' pitch is the bases'.
+	 */
+	void OSDevReportDockOffsets(const FOSDevTrainJob& Job)
+	{
+		for (int32 Index = 1; Index < Job.TestedEnd(); ++Index)
+		{
+			const AFGBuildableTrainPlatformCargo* Cargo = Cast<AFGBuildableTrainPlatformCargo>(Job.Chain[Index].Get());
+			FVector Centre;
+			if (Cargo && UOSCargoSlideComponent::GetCarCargoCentre(OSDevCarOver(Job, Cargo), Centre))
+			{
+				const double X = Cargo->GetActorTransform().InverseTransformPosition(Centre).X;
+				OSDevReport(*GLog, FString::Printf(TEXT("DOCK %s %s: car %+.1f cm off the middle%s"), *Cargo->GetClass()->GetName(),
+					FMath::Abs(X) <= 152.0 ? TEXT("PASS") : TEXT("FAIL"), X, Job.bSelfDrive ? TEXT(" (drove in by itself)") : TEXT("")));
+			}
+		}
+	}
+
 	void OSDevTrainFinish(UWorld* World, TSharedRef<FOSDevTrainJob> Job)
 	{
+		// A dedicated server shows nothing: no loaders there to check (its clients log what they see).
+		const bool bShown = !World->IsNetMode(NM_DedicatedServer);
+		if (bShown)
+		{
+			OSDevCheckLane(Job->Chain, TEXT("after the train"));
+		}
 		int32 Passed = 0, Checked = 0;
 		for (int32 Index = 1; Index < Job->TestedEnd(); ++Index)
 		{
@@ -2337,9 +2538,12 @@ namespace
 			const int32 CarNow = Car->GetFreightInventory()->GetNumItems(Item);
 			const bool bLoading = OSDevIsLoadingClass(Cargo);
 			// Loading: cargo left the base for the car. Unloading: cargo left the car for the base.
-			const bool bPass = bLoading ? (CarNow > Start->Value && BaseNow < Start->Key) : (BaseNow > Start->Key && CarNow < Start->Value);
-			OSDevReport(*GLog, FString::Printf(TEXT("TRAIN %s %s: %s, base %d -> %d, car %d -> %d"), *Cargo->GetClass()->GetName(), bPass ? TEXT("PASS") : TEXT("FAIL"),
-				bLoading ? TEXT("loading") : TEXT("unloading"), Start->Key, BaseNow, Start->Value, CarNow));
+			// Cancelled mid-transfer: the game plays the transfer to its end but moves nothing.
+			const bool bCancelled = FCString::Strifind(FCommandLine::Get(), TEXT("-OpenStationsFilmCancel=")) != nullptr;
+			const bool bPass = bCancelled ? (BaseNow == Start->Key && CarNow == Start->Value)
+				: bLoading ? (CarNow > Start->Value && BaseNow < Start->Key) : (BaseNow > Start->Key && CarNow < Start->Value);
+			OSDevReport(*GLog, FString::Printf(TEXT("TRAIN %s %s: %s%s, base %d -> %d, car %d -> %d"), *Cargo->GetClass()->GetName(), bPass ? TEXT("PASS") : TEXT("FAIL"),
+				bLoading ? TEXT("loading") : TEXT("unloading"), bCancelled ? TEXT(" (cancelled, nothing may move)") : TEXT(""), Start->Key, BaseNow, Start->Value, CarNow));
 			Passed += bPass ? 1 : 0;
 			++Checked;
 		}
@@ -2348,7 +2552,7 @@ namespace
 		// trolley ran from over the track (base Y 0) to over the box (704).
 		UOSCargoSlideComponent::DevOnSlideStart = nullptr;
 		int32 SlidePassed = 0, SlideChecked = 0, CranePassed = 0, CraneChecked = 0;
-		for (int32 Index = 1; Index < Job->TestedEnd(); ++Index)
+		for (int32 Index = 1; bShown && Index < Job->TestedEnd(); ++Index)
 		{
 			const AFGBuildableTrainPlatformCargo* Cargo = Cast<AFGBuildableTrainPlatformCargo>(Job->Chain[Index].Get());
 			const UOSCargoSlideComponent* Slide = Cargo ? Cargo->FindComponentByClass<UOSCargoSlideComponent>() : nullptr;
@@ -2400,13 +2604,35 @@ namespace
 	}
 
 	/** Every 3 s: logs changes; finishes once the train has docked and undocked again, or after 4 minutes. */
+	/** A cut transfer (-OpenStationsFilmCut): 1 while the loaders put themselves away (the train test waits), 2 checked. */
+	int32 GOSDevTrainCut = 0;
+
 	void OSDevTrainWatch(UWorld* World, TSharedRef<FOSDevTrainJob> Job)
 	{
+		if (GOSDevTrainCut == 2)   // -OpenStationsFilmCut took the cars away mid-transfer: nothing to count
+		{
+			GOSDevTrainCut = 0;
+			UOSCargoSlideComponent::DevOnSlideStart = nullptr;
+			if (AFGGameState* GameState = World->GetGameState<AFGGameState>(); GameState && Job->bCheatSet)
+			{
+				GameState->SetCheatNoPower(Job->bCheatBefore);
+			}
+			Job->Done();
+			return;
+		}
 		const AFGLocomotive* Locomotive = Job->Vehicles.Num() > 0 ? Cast<AFGLocomotive>(Job->Vehicles[0].Get()) : nullptr;
 		AFGTrain* Train = Locomotive ? Locomotive->GetTrain() : nullptr;
 		const int32 State = Train ? static_cast<int32>(Train->GetDockingState()) : -1;
-		Job->bDocked |= Train && Train->IsDocked();
-		const FString Now = FString::Printf(TEXT("train docking state %d | %s"), State, *OSDevTrainCounts(*Job));
+		if (Train && Train->IsDocked() && !Job->bDocked)
+		{
+			Job->bDocked = true;
+			OSDevReportDockOffsets(*Job);
+		}
+		FString Now = FString::Printf(TEXT("train docking state %d | %s"), State, *OSDevTrainCounts(*Job));
+		if (Job->bSelfDrive && Train)
+		{
+			Now += FString::Printf(TEXT(" | self driving %d, error %d"), Train->IsSelfDrivingEnabled() ? 1 : 0, static_cast<int32>(Train->GetSelfDrivingError()));
+		}
 		// Also every 30 s, so the test scripts' stall check (no log change for 180 s) never fires during a slow transfer.
 		if (Now != Job->LastState || FPlatformTime::Seconds() - Job->LastLogged > 30.0)
 		{
@@ -2414,16 +2640,20 @@ namespace
 			Job->LastLogged = FPlatformTime::Seconds();
 			OSDevReport(*GLog, FString::Printf(TEXT("TRAIN %s"), *Now));
 		}
-		const bool bFinished = Job->bDocked && Train && !Train->IsDocked();
+		const bool bFinished = GOSDevTrainCut == 0 && Job->bDocked && Train && !Train->IsDocked();
 		if (bFinished || FPlatformTime::Seconds() - Job->Started > 240.0)
 		{
+			if (Job->bSelfDrive && Train)
+			{
+				Train->SetSelfDrivingEnabled(false);   // its only stop is this station: it would dock again
+			}
 			// The slides finish their handover up to 1 s after the transfer ends (UOSCargoSlideComponent); count after it.
 			FTimerHandle FinishHandle;
 			World->GetTimerManager().SetTimer(FinishHandle, FTimerDelegate::CreateWeakLambda(World, [World, Job]() { OSDevTrainFinish(World, Job); }), 1.5f, false);
 			return;
 		}
 		FTimerHandle Handle;
-		World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [World, Job]() { OSDevTrainWatch(World, Job); }), 3.0f, false);
+		World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [World, Job]() { OSDevTrainWatch(World, Job); }), Job->bSelfDrive ? 0.2f : 3.0f, false);
 	}
 
 	void OSDevTrainRun(UWorld* World, TSharedRef<FOSDevTrainJob> Job)
@@ -2496,6 +2726,20 @@ namespace
 				OSDevTrainFinish(World, Job);
 				return;
 			}
+			if (Job->bSelfDrive)
+			{
+				AFGRailroadTimeTable* Table = Train->HasTimeTable() ? Train->GetTimeTable() : Train->NewTimeTable();
+				FTimeTableStop Stop;
+				Stop.Station = Station->GetStationIdentifier();
+				const bool bStops = Table && Stop.Station && Table->SetStops({ Stop });
+				Train->SetSelfDrivingEnabled(true);
+				OSDevReport(*GLog, FString::Printf(TEXT("TRAIN self driving: station identifier %s, timetable set %d, enabled %d, error %d, power %d"),
+					*GetNameSafe(Stop.Station), bStops, Train->IsSelfDrivingEnabled() ? 1 : 0, static_cast<int32>(Train->GetSelfDrivingError()),
+					Locomotive->HasPower() ? 1 : 0));
+				Job->Started = FPlatformTime::Seconds();
+				OSDevTrainWatch(World, Job);
+				return;
+			}
 			const int32 StateBefore = static_cast<int32>(Train->GetDockingState());
 			Train->Dock();
 			const bool bViaDock = Train->IsDocked();
@@ -2550,8 +2794,12 @@ namespace
 			OSDevTrainWatch(World, Job);
 		};
 		FTimerHandle Handle;
-		World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [Job, Dock]()
+		World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [World, Job, Dock]()
 		{
+			if (!World->IsNetMode(NM_DedicatedServer))
+			{
+				OSDevCheckLane(Job->Chain, TEXT("before docking"));
+			}
 			if (Job->BeforeDock)
 			{
 				Job->BeforeDock(Dock);
@@ -2585,7 +2833,8 @@ namespace
 		// bFromAbove; dev35's lower aim hit the box ~3.4 m early and every vehicle landed 2.9 m along +X). The locomotive
 		// 1 m toward the platforms, so its back stays on the station's end of the track (dev36, dev40). The cars snap
 		// to the coupler before them.
-		const FVector Track = Base->GetActorLocation() + FVector(0.0, 0.0, 136.0) + (Index == 0 ? Base->GetActorForwardVector() * 100.0 : FVector::ZeroVector);
+		const FVector Track = Base->GetActorLocation() + FVector(0.0, 0.0, 136.0)
+			+ Job->Chain[0]->GetActorForwardVector() * (Index == 0 ? Job->CarShift : Job->CarShift - 100.0);
 		const int32 ExtraScroll = Job->ExtraScroll;
 		// Over-track bases: from above, the ray meets the raised box (Z 966..1599) first (dev77 film: every car's aim hit
 		// it, the hologram stayed at the locomotive). Aim from beside the lane instead, as a player would: 6 m out on -Y
@@ -2640,6 +2889,12 @@ namespace
 		TSharedRef<FOSDevTrainJob> Job = MakeShared<FOSDevTrainJob>();
 		Job->Done = MoveTemp(Done);
 		Job->BeforeDock = MoveTemp(BeforeDock);
+		FParse::Value(FCommandLine::Get(), TEXT("-OpenStationsCarShift="), Job->CarShift);
+		if (FParse::Param(FCommandLine::Get(), TEXT("OpenStationsSelfDrive")))
+		{
+			Job->bSelfDrive = true;
+			Job->CarShift = 700.0;
+		}
 		for (const TWeakObjectPtr<AFGBuildable>& Weak : GOSDevTrainChain)
 		{
 			if (Weak.IsValid())
@@ -2656,6 +2911,514 @@ namespace
 		OSDevReport(*GLog, FString::Printf(TEXT("TRAIN building a locomotive and %d freight cars on chain D (its last base has none: track slack)"),
 			Job->TestedEnd() - 1));
 		OSDevTrainBuildNext(World, Job);
+	}
+
+	void OSDevBringPlayers(UWorld* World, const FVector& Near);
+
+	/** Docks the first train of Left (a station and the locomotive standing at it), then the next; "TRAIN AGAIN DONE" after the last. */
+	void OSDevTrainAgainNext(UWorld* World, TArray<TPair<TWeakObjectPtr<AFGBuildableRailroadStation>, TWeakObjectPtr<AFGLocomotive>>> Left)
+	{
+		if (Left.Num() == 0)
+		{
+			OSDevReport(*GLog, TEXT("TRAIN AGAIN DONE"));
+			return;
+		}
+		AFGBuildableRailroadStation* Station = Left[0].Key.Get();
+		AFGLocomotive* Locomotive = Left[0].Value.Get();
+		Left.RemoveAt(0);
+		if (!Station || !Locomotive)
+		{
+			OSDevReport(*GLog, TEXT("TRAIN AGAIN FAIL: a station or its locomotive is gone"));
+			OSDevTrainAgainNext(World, MoveTemp(Left));
+			return;
+		}
+		TSharedRef<FOSDevTrainJob> Job = MakeShared<FOSDevTrainJob>();
+		Job->Chain.Add(Station);
+		UFGTrainPlatformConnection* From = Station->GetStationOutputConnection();
+		while (From && Job->Chain.Num() < 12)
+		{
+			UFGTrainPlatformConnection* To = From->GetConnectedTo();
+			AFGBuildableTrainPlatform* Platform = To ? Cast<AFGBuildableTrainPlatform>(To->GetOwner()) : nullptr;
+			if (!Platform)
+			{
+				break;
+			}
+			Job->Chain.Add(Platform);
+			From = Platform->GetConnectionInOppositeDirection(To);
+		}
+		Job->Vehicles.Add(Locomotive);
+		for (TActorIterator<AFGFreightWagon> Car(World); Car; ++Car)
+		{
+			if (Car->GetTrain() == Locomotive->GetTrain())
+			{
+				Job->Vehicles.Add(*Car);
+			}
+		}
+		OSDevReport(*GLog, FString::Printf(TEXT("TRAIN AGAIN at %s: %d platforms, %d vehicles, %d more train(s) after it"), *Station->GetName(), Job->Chain.Num(),
+			Job->Vehicles.Num(), Left.Num()));
+		Job->Done = [World, Left]() { OSDevTrainAgainNext(World, Left); };
+		Job->BeforeDock = [](TFunction<void()> Dock) { Dock(); };   // no pictures
+		// Joined players onto the station's deck, so the train and the bases are near them; 8 s for it to reach them.
+		OSDevBringPlayers(World, Station->GetActorTransform().TransformPosition(FVector(0.0, 450.0, 400.0)));
+		FTimerHandle Handle;
+		World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [World, Job]() { OSDevTrainRun(World, Job); }), 8.0f, false);
+	}
+
+	/**
+	 * OpenStations.Dev.Train: docks every train already standing at one of our stations, one after the other (a loaded test save,
+	 * e.g. on a dedicated server): the chain is the station and the platforms linked behind it. Ends with "TRAIN AGAIN DONE".
+	 */
+	void OSDevTrainAgain(UWorld* World)
+	{
+		TArray<TPair<TWeakObjectPtr<AFGBuildableRailroadStation>, TWeakObjectPtr<AFGLocomotive>>> Trains;
+		for (TActorIterator<AFGBuildableRailroadStation> It(World); It; ++It)
+		{
+			for (TActorIterator<AFGLocomotive> Loco(World); OpenStations::IsOurs(*It) && Loco; ++Loco)
+			{
+				if (FVector::Dist2D(Loco->GetActorLocation(), It->GetActorLocation()) < 500.0)
+				{
+					Trains.Emplace(*It, *Loco);
+					break;
+				}
+			}
+		}
+		if (Trains.Num() == 0)
+		{
+			OSDevReport(*GLog, TEXT("TRAIN AGAIN FAIL: no locomotive at any of our stations"));
+			return;
+		}
+		OSDevTrainAgainNext(World, MoveTemp(Trains));
+	}
+
+	/**
+	 * "WALL <base> PASS/FAIL": walking into the outer wall of a cargo base's deck (visible at base Y 1168..1204), one base per
+	 * class: the player's capsule swept in from outside, over the wall's whole length at three heights (feet on the ground,
+	 * 4 m, 7 m), must be stopped by the base everywhere, and above the ramps not before the wall (over 25 cm off it, in the
+	 * air), except at the side ports and the fluid platform's tank. What else stands there (lifts, pipes, players) is ignored.
+	 */
+	void OSDevWallCheck(UWorld* World)
+	{
+		const AFGCharacterPlayer* Player = OSDevFirstPlayer(World);
+		const float Radius = Player ? Player->GetCapsuleComponent()->GetScaledCapsuleRadius() : 34.0f;
+		const float HalfHeight = Player ? Player->GetCapsuleComponent()->GetScaledCapsuleHalfHeight() : 88.0f;
+		TSet<UClass*> Seen;
+		int32 Passed = 0;
+		for (TActorIterator<AFGBuildableTrainPlatformCargo> It(World); It; ++It)
+		{
+			const OpenStations::FBaseFootprint* Footprint = OpenStations::BaseHooks::FindFootprint(It->GetClass());
+			if (!OpenStations::IsOurs(*It) || !Footprint || Footprint->Placement != OpenStations::EOSBasePlacement::Side || Seen.Contains(It->GetClass()))
+			{
+				continue;
+			}
+			Seen.Add(It->GetClass());
+			const FTransform Frame = It->GetActorTransform();
+			// The platform's side ports (X +-171..429) and the fluid one's tank (X +-137) stand out from the wall.
+			const UStaticMeshComponent* Deck = FindObjectFast<UStaticMeshComponent>(*It, TEXT("Deck"));
+			const FString DeckName = Deck && Deck->GetStaticMesh() ? Deck->GetStaticMesh()->GetName() : FString();
+			const bool bPorts = !DeckName.EndsWith(TEXT("Blank")), bTank = DeckName.Contains(TEXT("Fluid"));
+			int32 Sweeps = 0, Through = 0, Early = 0, Clear = 0;
+			double Furthest = 0.0;
+			double Deepest = 1e9;
+			FString DeepestAt;
+			TArray<FString> Open;
+			for (const double Z : { HalfHeight + 8.0, 400.0, 700.0 })
+			{
+				for (double X = -540.0; X <= 540.0; X += 45.0)
+				{
+					++Sweeps;
+					FCollisionQueryParams Params(TEXT("OSDevWall"), false, Player);
+					bool bStopped = false;
+					double At = 0.0;
+					FString By;
+					for (int32 Try = 0; Try < 12 && !bStopped; ++Try)
+					{
+						FHitResult Hit;
+						if (!World->SweepSingleByChannel(Hit, Frame.TransformPosition(FVector(X, 1700.0, Z)), Frame.TransformPosition(FVector(X, 700.0, Z)),
+							FQuat::Identity, ECC_Pawn, FCollisionShape::MakeCapsule(Radius, HalfHeight), Params))
+						{
+							break;
+						}
+						if (Hit.GetActor() == *It)
+						{
+							bStopped = true;
+							At = Frame.InverseTransformPosition(Hit.Location).Y - Radius;
+							By = GetNameSafe(Hit.GetComponent());
+						}
+						else if (Hit.GetActor())
+						{
+							Params.AddIgnoredActor(Hit.GetActor());
+						}
+						else
+						{
+							break;
+						}
+					}
+					if (!bStopped || At < 1050.0)
+					{
+						++Through;
+						Open.Add(bStopped ? FString::Printf(TEXT("X %.0f Z %.0f in to Y %.0f (%s)"), X, Z, At, *By) : FString::Printf(TEXT("X %.0f Z %.0f nothing"), X, Z));
+					}
+					const double AbsX = FMath::Abs(X);
+					if (bStopped && Z > 300.0 && !(bPorts && AbsX > 171.0 - Radius && AbsX < 429.0 + Radius) && !(bTank && AbsX < 137.0 + Radius))
+					{
+						++Clear;
+						Furthest = By == TEXT("Deck") ? FMath::Max(Furthest, At) : Furthest;
+						// Only the deck's own collision: the posts under the outer up ports (PortHousing) are real, X +-574..798.
+						if (At > 1204.0 + 25.0 && By == TEXT("Deck"))
+						{
+							++Early;
+							Open.Add(FString::Printf(TEXT("X %.0f Z %.0f stopped in the air at Y %.0f (%s)"), X, Z, At, *By));
+						}
+					}
+					if (bStopped && At < Deepest)
+					{
+						Deepest = At;
+						DeepestAt = FString::Printf(TEXT("X %.0f Z %.0f (%s)"), X, Z, *By);
+					}
+				}
+			}
+			const bool bPass = Through == 0 && Early == 0 && Clear > 0;
+			Passed += bPass ? 1 : 0;
+			OSDevReport(*GLog, FString::Printf(TEXT("WALL %s %s: %d of %d sweeps stopped at the wall, deepest Y %.0f at %s; %d on the bare wall (%s), furthest out Y %.0f, %d in the air%s%s"), *It->GetClass()->GetName(),
+				bPass ? TEXT("PASS") : TEXT("FAIL"), Sweeps - Through, Sweeps, Deepest, *DeepestAt, Clear, *DeckName, Furthest, Early, Open.Num() > 0 ? TEXT("; open: ") : TEXT(""),
+				*FString::Join(TArray<FString>(Open.GetData(), FMath::Min(Open.Num(), 12)), TEXT(", "))));
+		}
+		OSDevReport(*GLog, FString::Printf(TEXT("WALL DONE: %d of %d base classes passed"), Passed, Seen.Num()));
+	}
+
+	/**
+	 * SOLID: gantries, spans and walkways are solid where they show, one of each mesh. A player's capsule dropped on a few
+	 * points lands on the visible top there (within 45 cm; the vanilla boxes skip 35 cm insets), gets through the opening in a
+	 * station-base gantry's foot, and stops at a walkway's front railing. Heights read off the cut meshes (piece frame).
+	 */
+	void OSDevSolidCheck(UWorld* World)
+	{
+		struct FSpot { const TCHAR* Mesh; float X, Y, Top; };
+		static const FSpot Spots[] = {
+			{ TEXT("Gantry_Station_S"), -600.f, -300.f, 2015.f }, { TEXT("Gantry_Station_S"), 0.f, -700.f, 1923.f }, { TEXT("Gantry_Station_S"), 300.f, -900.f, 1884.f },
+			{ TEXT("Gantry_Station_C"), -600.f, -300.f, 1275.f }, { TEXT("Gantry_Station_C"), 0.f, -700.f, 1183.f }, { TEXT("Gantry_Station_C"), 300.f, -900.f, 1144.f },
+			{ TEXT("Gantry_Freight_S"), 0.f, -700.f, 1913.f }, { TEXT("Gantry_Freight_C"), 0.f, -700.f, 1173.f },
+			{ TEXT("Gantry_Fluid_S"), 0.f, -700.f, 1913.f }, { TEXT("Gantry_Fluid_C"), 0.f, -700.f, 1173.f },
+			{ TEXT("Span_Station"), -600.f, -300.f, 145.f }, { TEXT("Span_Station"), 0.f, -300.f, 72.f },
+			{ TEXT("Span_Freight"), 0.f, -300.f, 75.f }, { TEXT("Span_Fluid"), 0.f, -300.f, 75.f },
+			{ TEXT("Walkway_S"), 0.f, 0.f, 791.f }, { TEXT("Walkway_F"), 0.f, 0.f, 791.f }, { TEXT("Walkway_C"), 0.f, 0.f, 651.f }, { TEXT("Walkway_K"), 0.f, 450.f, 651.f },
+		};
+		// A straight walk along Y at this X, feet at Feet; Stop: where the capsule's front must stop (0: it must get through).
+		struct FWalk { const TCHAR* Mesh; float X, FromY, ToY, Feet, Stop; };
+		static const FWalk Walks[] = {
+			{ TEXT("Gantry_Station_S"), -270.f, 350.f, -350.f, 130.f, 0.f }, { TEXT("Gantry_Freight_S"), 0.f, 350.f, -350.f, 130.f, 0.f },
+			{ TEXT("Gantry_Fluid_S"), 0.f, 350.f, -350.f, 130.f, 0.f },
+			{ TEXT("Walkway_S"), 0.f, 60.f, -300.f, 795.f, -127.f }, { TEXT("Walkway_F"), 0.f, 60.f, -300.f, 795.f, -127.f },
+			{ TEXT("Walkway_C"), 0.f, 60.f, -300.f, 655.f, -127.f }, { TEXT("Walkway_K"), 0.f, 450.f, 150.f, 655.f, 338.f },
+		};
+		constexpr float Radius = 40.f, HalfHeight = 88.f;
+		const FCollisionShape Capsule = FCollisionShape::MakeCapsule(Radius, HalfHeight);
+		TSet<FString> Seen;
+		int32 Checks = 0, Failed = 0;
+		for (TActorIterator<AOSStationPiece> It(World); It; ++It)
+		{
+			TInlineComponentArray<UStaticMeshComponent*> Parts(*It);
+			for (UStaticMeshComponent* Part : Parts)
+			{
+				FString Name = Part->GetStaticMesh() ? Part->GetStaticMesh()->GetName() : FString();
+				if (!Name.RemoveFromStart(TEXT("SM_OS_")) || !Part->IsQueryCollisionEnabled() || Seen.Contains(Name))
+				{
+					continue;
+				}
+				const FTransform& Frame = Part->GetComponentTransform();
+				auto Sweep = [&](const FVector& From, const FVector& To, FHitResult& Hit)
+				{
+					return Part->SweepComponent(Hit, Frame.TransformPosition(From), Frame.TransformPosition(To), FQuat::Identity, Capsule);
+				};
+				for (const FSpot& Spot : Spots)
+				{
+					if (Name != Spot.Mesh)
+					{
+						continue;
+					}
+					Seen.Add(Name);
+					FHitResult Hit;
+					const bool bHit = Sweep(FVector(Spot.X, Spot.Y, Spot.Top + 600.f), FVector(Spot.X, Spot.Y, Spot.Top - 600.f), Hit);
+					const double Feet = bHit ? Frame.InverseTransformPosition(Hit.Location).Z - HalfHeight : 0.0;
+					const bool bOK = bHit && FMath::Abs(Feet - Spot.Top) <= 45.0;
+					++Checks;
+					Failed += bOK ? 0 : 1;
+					OSDevReport(*GLog, FString::Printf(TEXT("SOLID %s %s: at (%.0f, %.0f) %s, visible top %.0f"), Spot.Mesh, bOK ? TEXT("PASS") : TEXT("FAIL"),
+						Spot.X, Spot.Y, bHit ? *FString::Printf(TEXT("stands at %.0f"), Feet) : TEXT("falls through"), Spot.Top));
+				}
+				for (const FWalk& Walk : Walks)
+				{
+					if (Name != Walk.Mesh)
+					{
+						continue;
+					}
+					FHitResult Hit;
+					const double Z = Walk.Feet + HalfHeight;
+					const bool bHit = Sweep(FVector(Walk.X, Walk.FromY, Z), FVector(Walk.X, Walk.ToY, Z), Hit);
+					const double Front = bHit ? Frame.InverseTransformPosition(Hit.Location).Y - Radius : 0.0;
+					const bool bOK = Walk.Stop == 0.f ? !bHit : bHit && FMath::Abs(Front - Walk.Stop) <= 15.0;
+					++Checks;
+					Failed += bOK ? 0 : 1;
+					OSDevReport(*GLog, FString::Printf(TEXT("SOLID %s %s: walk at X %.0f from Y %.0f %s, %s"), Walk.Mesh, bOK ? TEXT("PASS") : TEXT("FAIL"), Walk.X, Walk.FromY,
+						bHit ? *FString::Printf(TEXT("stopped at Y %.0f"), Front) : TEXT("got through"),
+						Walk.Stop == 0.f ? TEXT("the opening should be free") : *FString::Printf(TEXT("the railing is at Y %.0f"), Walk.Stop)));
+				}
+			}
+		}
+		OSDevReport(*GLog, FString::Printf(TEXT("SOLID DONE: %d checks on %d meshes, %d failed"), Checks, Seen.Num(), Failed));
+	}
+
+	/**
+	 * "CRANESLOT": a crane gantry over a base with ports above (converted Modular Stations saves can hold one; such a base has
+	 * no gantry slot) must not switch the base to the crane. Spawned as a load would, linked to the base. The control: the
+	 * same gantry over a base with a slot does switch it. Both are removed again; then Done.
+	 */
+	void OSDevCraneSlotCheck(UWorld* World, TFunction<void()> Done)
+	{
+		UClass* GantryClass = nullptr;
+		for (TActorIterator<AOSStationPiece> It(World); It && !GantryClass; ++It)
+		{
+			GantryClass = It->CarriesCrane() ? It->GetClass() : nullptr;
+		}
+		AFGBuildableTrainPlatformCargo* NoSlot = nullptr;
+		AFGBuildableTrainPlatformCargo* Slot = nullptr;
+		const UOSPieceRegistry* Registry = UOSPieceRegistry::Get(World);
+		for (TActorIterator<AFGBuildableTrainPlatformCargo> It(World); It && Registry; ++It)
+		{
+			TArray<AOSStationPiece*> Gantries;
+			Registry->GetGantriesOn(*It, Gantries, true);
+			const OpenStations::FBaseFootprint* Footprint = OpenStations::BaseHooks::FindFootprint(It->GetClass());
+			if (OpenStations::IsOurs(*It) && Gantries.Num() == 0 && Footprint && Footprint->Placement == OpenStations::EOSBasePlacement::Side
+				&& It->FindComponentByClass<UOSCraneDrive>())
+			{
+				(AOSStationPiece::HasGantrySlot(*It) ? Slot : NoSlot) = *It;
+			}
+		}
+		AFGBuildableSubsystem* Buildables = AFGBuildableSubsystem::Get(World);
+		if (!GantryClass || !NoSlot || !Slot || !Buildables)
+		{
+			OSDevReport(*GLog, FString::Printf(TEXT("CRANESLOT SKIPPED: gantry class %s, base without a slot %s, with one %s"), *GetNameSafe(GantryClass),
+				*GetNameSafe(NoSlot), *GetNameSafe(Slot)));
+			Done();
+			return;
+		}
+		TArray<TWeakObjectPtr<AOSStationPiece>> Spawned;
+		for (AFGBuildableTrainPlatformCargo* Base : { NoSlot, Slot })
+		{
+			AOSStationPiece* Gantry = Cast<AOSStationPiece>(Buildables->BeginSpawnBuildable(GantryClass, Base->GetActorTransform()));
+			if (Gantry)
+			{
+				Gantry->SetPendingTarget(Base);
+				Gantry->FinishSpawning(Base->GetActorTransform());
+			}
+			Spawned.Add(Gantry);
+		}
+		FTimerHandle Handle;
+		World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [Spawned, NoSlot, Slot, Done]()
+		{
+			int32 Index = 0;
+			for (const AFGBuildableTrainPlatformCargo* Base : { NoSlot, Slot })
+			{
+				const AOSStationPiece* Gantry = Spawned[Index].Get();
+				const UOSCraneDrive* Drive = Base->FindComponentByClass<UOSCraneDrive>();
+				const bool bWant = Index == 1;
+				const bool bLinked = Gantry && Gantry->GetBase() == Base;
+				OSDevReport(*GLog, FString::Printf(TEXT("CRANESLOT %s %s: %s, gantry linked %d, crane on %d, expected %d"), bWant ? TEXT("control") : TEXT("no slot"),
+					bLinked && Drive && Drive->IsCraneOn() == bWant ? TEXT("PASS") : TEXT("FAIL"), *Base->GetClass()->GetName(), bLinked ? 1 : 0,
+					Drive && Drive->IsCraneOn() ? 1 : 0, bWant ? 1 : 0));
+				++Index;
+			}
+			for (const TWeakObjectPtr<AOSStationPiece>& Gantry : Spawned)
+			{
+				if (Gantry.IsValid())
+				{
+					Gantry->Destroy();
+				}
+			}
+			Done();
+		}), 4.0f, false);
+	}
+
+	/**
+	 * "BUILDFX": the loader of a base that was just built waits for the base's build animation. One of every cargo base class
+	 * is spawned the way the build gun does (with its builder set), 60 m above a standing one, and watched every 0.1 s: PASS
+	 * when the animation ran, no loader showed during it, and one did after it. The spawned bases are removed; then Done.
+	 */
+	void OSDevBuildEffectCheck(UWorld* World, TFunction<void()> Done)
+	{
+		struct FWatched
+		{
+			TWeakObjectPtr<AFGBuildable> Base;
+			double EffectSeen = 0.0;  // the last sample with the animation running
+			double LoaderSeen = 0.0;  // the first sample with a loader
+			bool bEarly = false;      // both in one sample
+		};
+		AFGBuildableSubsystem* Buildables = AFGBuildableSubsystem::Get(World);
+		AFGCharacterPlayer* Builder = OSDevFirstPlayer(World);
+		TMap<UClass*, FTransform> Classes;
+		for (TActorIterator<AFGBuildableTrainPlatformCargo> It(World); It; ++It)
+		{
+			if (It->FindComponentByClass<UOSCargoSlideComponent>() && !Classes.Contains(It->GetClass()))
+			{
+				FTransform Above = It->GetActorTransform();
+				Above.AddToTranslation(FVector(0.0, 0.0, 6000.0));
+				Classes.Add(It->GetClass(), Above);
+			}
+		}
+		if (!Buildables || !Builder || Classes.Num() == 0)
+		{
+			OSDevReport(*GLog, FString::Printf(TEXT("BUILDFX SKIPPED: builder %s, %d base classes"), *GetNameSafe(Builder), Classes.Num()));
+			Done();
+			return;
+		}
+		TSharedRef<TArray<FWatched>> Watched = MakeShared<TArray<FWatched>>();
+		for (const TPair<UClass*, FTransform>& Class : Classes)
+		{
+			if (AFGBuildable* Base = Buildables->BeginSpawnBuildable(Class.Key, Class.Value))
+			{
+				Base->SetBuildEffectInstigator(Builder);
+				Base->FinishSpawning(Class.Value);
+				Watched->AddDefaulted_GetRef().Base = Base;
+			}
+		}
+		const double Start = World->GetTimeSeconds();
+		TSharedRef<FTimerHandle> Handle = MakeShared<FTimerHandle>();
+		World->GetTimerManager().SetTimer(*Handle, FTimerDelegate::CreateWeakLambda(World, [World, Watched, Start, Handle, Done]()
+		{
+			const double Now = World->GetTimeSeconds() - Start;
+			bool bAll = true;
+			for (FWatched& Entry : *Watched)
+			{
+				const AFGBuildable* Base = Entry.Base.Get();
+				const UOSCargoSlideComponent* Slide = Base ? Base->FindComponentByClass<UOSCargoSlideComponent>() : nullptr;
+				const bool bEffect = Base && Base->IsPlayingBuildEffect();
+				const bool bLoader = Slide && Slide->DevHasLoader();
+				Entry.EffectSeen = bEffect ? Now : Entry.EffectSeen;
+				Entry.LoaderSeen = bLoader && Entry.LoaderSeen == 0.0 ? Now : Entry.LoaderSeen;
+				Entry.bEarly |= bEffect && bLoader;
+				bAll &= bLoader && !bEffect;
+			}
+			if (!bAll && Now < 40.0)
+			{
+				return;
+			}
+			for (const FWatched& Entry : *Watched)
+			{
+				const bool bPass = Entry.EffectSeen > 0.0 && Entry.LoaderSeen > 0.0 && !Entry.bEarly;
+				OSDevReport(*GLog, FString::Printf(TEXT("BUILDFX %s %s: animation until %.1f s, loader from %.1f s%s"), bPass ? TEXT("PASS") : TEXT("FAIL"),
+					Entry.Base.IsValid() ? *Entry.Base->GetClass()->GetName() : TEXT("(gone)"), Entry.EffectSeen, Entry.LoaderSeen,
+					Entry.bEarly ? TEXT(", loader during the animation") : TEXT("")));
+				if (Entry.Base.IsValid())
+				{
+					Entry.Base->Destroy();
+				}
+			}
+			const TFunction<void()> Next = Done;  // copies: clearing the timer frees this lambda and what it holds
+			const TSharedRef<FTimerHandle> Timer = Handle;
+			World->GetTimerManager().ClearTimer(*Timer);
+			Next();
+		}), 0.1f, true);
+	}
+
+	/**
+	 * -OpenStationsFilmCancel=<s>: that long after docking, the docking is cancelled as from the train menu. The game lets a
+	 * running transfer play to its end (FGTrain.h) but moves no cargo, and leaves the car's container as the transfer would
+	 * have (a full car looks empty until it docks again); the loaders must end the same way. Then the train undocks.
+	 */
+	void OSDevCancelDocking(AFGBuildable* Base)
+	{
+		const AFGBuildableTrainPlatformCargo* Cargo = Cast<AFGBuildableTrainPlatformCargo>(Base);
+		const AFGFreightWagon* Car = Cargo ? Cast<AFGFreightWagon>(Cargo->GetDockedActor()) : nullptr;
+		AFGTrain* Train = Car ? Car->GetTrain() : nullptr;
+		if (Train)
+		{
+			Train->CancelDockingSequence();
+		}
+		OSDevReport(*GLog, FString::Printf(TEXT("TRAIN docking cancelled mid-transfer: train %s, requested %d"), *GetNameSafe(Train),
+			Train && Train->IsDockingCancelRequested() ? 1 : 0));
+	}
+
+	/**
+	 * -OpenStationsFilmCut=<s>: that long after docking, the cars over the filmed bases are taken away mid-transfer. No
+	 * player can do that: the game refuses to dismantle a docked car (AFGRailroadVehicle::CanDismantle), and its own docking
+	 * sequence crashes on the missing car at its next step (UpdateDockingSequence, dev169); the bases' timers are therefore
+	 * cleared after the check. It stands for whatever else (another mod, an admin tool) might remove one. The
+	 * loaders must put themselves away: 10 s later "CUT <base> PASS/FAIL" (the cycle was cut short, nothing moves) and the
+	 * LANE check (nothing left where a train drives). Then the train test ends.
+	 */
+	void OSDevCutTransfer(UWorld* World, const TArray<AFGBuildable*>& Bases)
+	{
+		GOSDevTrainCut = 1;
+		int32 Cars = 0;
+		TArray<TWeakObjectPtr<AFGBuildable>> Weak;
+		for (AFGBuildable* Base : Bases)
+		{
+			Weak.Add(Base);
+			const AFGBuildableTrainPlatformCargo* Cargo = Cast<AFGBuildableTrainPlatformCargo>(Base);
+			if (AFGFreightWagon* Car = Cargo ? Cast<AFGFreightWagon>(Cargo->GetDockedActor()) : nullptr)
+			{
+				IFGDismantleInterface::Execute_Dismantle(Car);
+				++Cars;
+			}
+		}
+		OSDevReport(*GLog, FString::Printf(TEXT("CUT: %d of %d cars dismantled mid-transfer"), Cars, Bases.Num()));
+		FTimerHandle Handle;
+		World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [Weak]()
+		{
+			for (const TWeakObjectPtr<AFGBuildable>& Base : Weak)
+			{
+				const UOSCargoSlideComponent* Slide = Base.IsValid() ? Base->FindComponentByClass<UOSCargoSlideComponent>() : nullptr;
+				const int32 Cut = Slide ? Slide->GetDevStats().CutShort : -1;
+				OSDevReport(*GLog, FString::Printf(TEXT("CUT %s %s: cut short %d, still moving %d (%s)"), *GetNameSafe(Base.IsValid() ? Base->GetClass() : nullptr),
+					Slide && Cut == 1 && !Slide->IsCycling() ? TEXT("PASS") : TEXT("FAIL"), Cut, Slide && Slide->IsCycling() ? 1 : 0,
+					Slide ? *Slide->DevVisualState() : TEXT("no slide")));
+			}
+			OSDevCheckLane(Weak, TEXT("after a cut transfer"));
+			for (const TWeakObjectPtr<AFGBuildable>& Base : Weak)
+			{
+				if (Base.IsValid() && Base->GetWorld())
+				{
+					Base->GetWorld()->GetTimerManager().ClearAllTimersForObject(Base.Get());
+				}
+			}
+			GOSDevTrainCut = 2;
+		}), 10.0f, false);
+	}
+
+	/**
+	 * -OpenStationsFilmPaint: paints the film's cargo bases, and 2 s later "PAINT <base> PASS/FAIL": painting changed the
+	 * base's own paint, and every loader part carries the same (the film shows the colours).
+	 */
+	void OSDevPaintBases(UWorld* World, const TArray<AFGBuildable*>& Chain)
+	{
+		TArray<TPair<TWeakObjectPtr<AFGBuildable>, TArray<float>>> Before;
+		for (AFGBuildable* Base : Chain)
+		{
+			const UOSCargoSlideComponent* Slide = Base ? Base->FindComponentByClass<UOSCargoSlideComponent>() : nullptr;
+			TArray<float> Paint;
+			int32 Parts = 0;
+			if (Slide)
+			{
+				Slide->DevPaintMismatches(Paint, Parts);
+				Before.Emplace(Base, Paint);
+			}
+			OSDevPaint(Base, TEXT("SwatchDesc_Slot5"));
+		}
+		FTimerHandle Handle;
+		World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [Before]()
+		{
+			for (const TPair<TWeakObjectPtr<AFGBuildable>, TArray<float>>& Entry : Before)
+			{
+				const UOSCargoSlideComponent* Slide = Entry.Key.IsValid() ? Entry.Key->FindComponentByClass<UOSCargoSlideComponent>() : nullptr;
+				TArray<float> Paint;
+				int32 Parts = 0;
+				const int32 Wrong = Slide ? Slide->DevPaintMismatches(Paint, Parts) : -1;
+				const bool bChanged = Paint != Entry.Value;
+				OSDevReport(*GLog, FString::Printf(TEXT("PAINT %s %s: %d of %d loader parts differ from the base's paint, the base's paint changed %d (%d floats)"),
+					*GetNameSafe(Entry.Key.IsValid() ? Entry.Key->GetClass() : nullptr), Wrong == 0 && bChanged && Parts > 0 ? TEXT("PASS") : TEXT("FAIL"),
+					Wrong, Parts, bChanged ? 1 : 0, Paint.Num()));
+			}
+		}), 2.0f, false);
 	}
 
 	/** One line of what this machine sees (used by the client watch): pieces, links, kit sets, lights, bases, layouts. */
@@ -2718,7 +3481,251 @@ namespace
 				UE_LOG(LogOpenStations, Log, TEXT("[OSClient] %s"), *Now);
 			}
 		}), 5.0f, true, 5.0f);
+		// The loaders as this client sees them: one line per slide (the host's TRAIN/SLIDE lines are the reference) and a
+		// picture of the first slide in and the first slide out, from the host's transfer shot position.
+		TSharedRef<TPair<bool, bool>> Shot = MakeShared<TPair<bool, bool>>(false, false);
+		UOSCargoSlideComponent::DevOnSlideStart = [World, Shot](UOSCargoSlideComponent* Slide, bool bOut)
+		{
+			const AActor* Base = Slide ? Slide->GetOwner() : nullptr;
+			if (!Base)
+			{
+				return;
+			}
+			UE_LOG(LogOpenStations, Log, TEXT("[OSClient] SLIDE %s %s starts"), *Base->GetName(), bOut ? TEXT("out") : TEXT("in"));
+			bool& bDone = bOut ? Shot->Value : Shot->Key;
+			if (bDone)
+			{
+				return;
+			}
+			bDone = true;
+			FString Directory;
+			if (!FParse::Value(FCommandLine::Get(), TEXT("-OpenStationsShotDir="), Directory))
+			{
+				Directory = FPaths::ProjectSavedDir() / TEXT("OpenStations");
+			}
+			const FTransform Frame = Base->GetActorTransform();
+			const FOSDevShot View = { Frame.TransformPosition(FVector(0.0, 560.0, 500.0)), Frame.TransformVector(FVector(-2400.0, -1600.0, 1500.0)) };
+			const TArray<FOSDevShot> Shots = bOut ? TArray<FOSDevShot>{ View, View } : TArray<FOSDevShot>{ View };
+			UE_LOG(LogOpenStations, Log, TEXT("[OSClient] SLIDE shot of %s sliding %s"), *Base->GetName(), bOut ? TEXT("out") : TEXT("in"));
+			OSDevShoot(World, Shots, Directory, bOut ? 1 : 0, []() {}, TEXT("Client_Transfer_"), bOut ? 2.2f : 5.0f);
+		};
+		// Every transfer on our cargo bases as this client sees it (the replicated docking status): its start with the loader
+		// kind and whether the crane is on, its end with what the loader and the crane did. The first crane, over-track and
+		// under-track transfer each get a picture 12 s in, framed as the host's films are.
+		TSharedRef<TMap<TWeakObjectPtr<AFGBuildableTrainPlatformCargo>, uint8>> Status = MakeShared<TMap<TWeakObjectPtr<AFGBuildableTrainPlatformCargo>, uint8>>();
+		TSharedRef<TSet<FString>> Pictured = MakeShared<TSet<FString>>();
+		FTimerHandle Transfers;
+		World->GetTimerManager().SetTimer(Transfers, FTimerDelegate::CreateWeakLambda(World, [World, Status, Pictured]()
+		{
+			const auto Busy = [](uint8 Value)
+			{
+				return Value == static_cast<uint8>(ETrainPlatformDockingStatus::ETPDS_Loading) || Value == static_cast<uint8>(ETrainPlatformDockingStatus::ETPDS_Unloading);
+			};
+			for (TActorIterator<AFGBuildableTrainPlatformCargo> It(World); It; ++It)
+			{
+				AFGBuildableTrainPlatformCargo* Base = *It;
+				if (!OpenStations::IsOurs(Base))
+				{
+					continue;
+				}
+				const uint8 Now = static_cast<uint8>(Base->GetDockingStatus());
+				uint8* Before = Status->Find(TWeakObjectPtr<AFGBuildableTrainPlatformCargo>(Base));
+				if (!Before)
+				{
+					Status->Add(TWeakObjectPtr<AFGBuildableTrainPlatformCargo>(Base), Now);
+					continue;
+				}
+				if (Busy(Now) == Busy(*Before))
+				{
+					*Before = Now;
+					continue;
+				}
+				*Before = Now;
+				const UOSCargoSlideComponent* Slide = Base->FindComponentByClass<UOSCargoSlideComponent>();
+				const UOSCraneDrive* Crane = Base->FindComponentByClass<UOSCraneDrive>();
+				const EOSCargoLoaderKind Kind = Slide ? Slide->GetKind() : EOSCargoLoaderKind::Side;
+				const bool bCrane = Crane && Crane->IsCraneOn();
+				const TCHAR* KindName = bCrane ? TEXT("crane") : Kind == EOSCargoLoaderKind::Over ? TEXT("over") : Kind == EOSCargoLoaderKind::Under ? TEXT("under") : TEXT("side");
+				if (Busy(Now))
+				{
+					UE_LOG(LogOpenStations, Log, TEXT("[OSClient] TRANSFER %s starts: %s, loader %s, slide component %d, crane drive %d"), *Base->GetName(),
+						Now == static_cast<uint8>(ETrainPlatformDockingStatus::ETPDS_Loading) ? TEXT("loading") : TEXT("unloading"), KindName, Slide ? 1 : 0, Crane ? 1 : 0);
+					if (FCString::Strcmp(KindName, TEXT("side")) != 0 && !Pictured->Contains(KindName))
+					{
+						Pictured->Add(KindName);
+						FString Directory;
+						if (!FParse::Value(FCommandLine::Get(), TEXT("-OpenStationsShotDir="), Directory))
+						{
+							Directory = FPaths::ProjectSavedDir() / TEXT("OpenStations");
+						}
+						const FTransform Frame = Base->GetActorTransform();
+						const bool bOver = Kind == EOSCargoLoaderKind::Over && !bCrane;
+						const bool bUnder = Kind == EOSCargoLoaderKind::Under && !bCrane;
+						const FVector Eye = Frame.TransformPosition(bOver ? FVector(0.0, -2300.0, 450.0) : bUnder ? FVector(0.0, -1800.0, 2000.0) : FVector(0.0, -2900.0, 1150.0));
+						const FVector Target = Frame.TransformPosition(bOver ? FVector(0.0, 0.0, 1000.0) : bUnder ? FVector(0.0, 150.0, -450.0) : FVector(0.0, 300.0, 1000.0));
+						UE_LOG(LogOpenStations, Log, TEXT("[OSClient] TRANSFER shot of %s (%s) in 12 s"), *Base->GetName(), KindName);
+						OSDevShoot(World, { FOSDevShot{ Target, Eye - Target } }, Directory, 0, []() {}, FString::Printf(TEXT("Client_%s_"), KindName), 12.0f);
+					}
+					continue;
+				}
+				FString Stats;
+				if (Slide)
+				{
+					const UOSCargoSlideComponent::FDevStats& S = Slide->GetDevStats();
+					Stats += FString::Printf(TEXT(" | loader: %d cycle(s), in %d, out %d, end mismatches %d, cut short %d, loader %d, car copy %d"),
+						S.Cycles, S.SlidesIn, S.SlidesOut, S.EndMismatches, S.CutShort, S.bLoader ? 1 : 0, S.bCarCopy ? 1 : 0);
+				}
+				if (Crane)
+				{
+					const UOSCraneDrive::FDevStats& S = Crane->GetDevStats();
+					Stats += S.Samples > 0 ? FString::Printf(TEXT(" | crane: %d samples, closest %.0f cm, trolley Y %.0f..%.0f"), S.Samples, S.Closest, S.RailMinY, S.RailMaxY)
+						: FString(TEXT(" | crane: no samples"));
+				}
+				UE_LOG(LogOpenStations, Log, TEXT("[OSClient] TRANSFER %s ends (%s)%s"), *Base->GetName(), KindName, *Stats);
+			}
+		}), 0.5f, true, 0.5f);
 		UE_LOG(LogOpenStations, Log, TEXT("[OSClient] watch started (net mode %d)"), static_cast<int32>(World->GetNetMode()));
+	}
+
+	/**
+	 * Sound check (dev builds, worlds that play sound; on with -OpenStationsSoundWatch, -OpenStationsDevFilm or
+	 * -OpenStationsClientWatch). Vanilla's station sounds are Wwise events posted by animation notifies on its crane
+	 * skeleton, which our bases hide but which may still animate. Two parts:
+	 * - every event a notify posts on a cargo base's skeleton: one [OSSound] NOTIFY line (ours or vanilla, base, event,
+	 *   animation, skeleton drawn), at most 400 per process;
+	 * - while one of our cargo bases transfers (and 8 s after), every 0.25 s: the Wwise sources within 40 m with active
+	 *   events (owner.component), logged when that set changes, and the base's skeletons at each transfer start.
+	 */
+	void OSDevSoundWatch(UWorld* World)
+	{
+		static bool bHooked = false;
+		if (!bHooked)
+		{
+			bHooked = true;
+			SUBSCRIBE_METHOD_EXPLICIT_VIRTUAL_AFTER(void(UFGAnimNotify_AutoAkEvent::*)(USkeletalMeshComponent*, UAnimSequenceBase*), UFGAnimNotify_AutoAkEvent::Notify,
+				GetMutableDefault<UFGAnimNotify_AutoAkEvent>(), [](UFGAnimNotify_AutoAkEvent* Self, USkeletalMeshComponent* Mesh, UAnimSequenceBase* Animation)
+				{
+					static int32 Lines = 0;
+					const AFGBuildableTrainPlatformCargo* Base = Mesh ? Cast<AFGBuildableTrainPlatformCargo>(Mesh->GetOwner()) : nullptr;
+					if (!Base || !Self || Lines >= 400 || Mesh->GetWorld() == nullptr || Mesh->GetWorld()->IsNetMode(NM_DedicatedServer))
+					{
+						return;
+					}
+					++Lines;
+					UE_LOG(LogOpenStations, Log, TEXT("[OSSound] NOTIFY %s %s: %s from %s on %s (drawn %d), status %d, at %.2f s"),
+						OpenStations::IsOurs(Base) ? TEXT("ours") : TEXT("vanilla"), *Base->GetName(), *GetNameSafe(Self->GetAudioEvent()), *GetNameSafe(Animation),
+						*Mesh->GetName(), Mesh->GetVisibleFlag() && !Mesh->bHiddenInGame ? 1 : 0, static_cast<int32>(Base->GetDockingStatus()), Mesh->GetWorld()->GetTimeSeconds());
+				});
+		}
+		struct FWatch
+		{
+			FString Last;
+			double QuietAt = 0.0;
+			bool bBusy = false;
+		};
+		TSharedRef<TMap<TWeakObjectPtr<AFGBuildableTrainPlatformCargo>, FWatch>> Watches = MakeShared<TMap<TWeakObjectPtr<AFGBuildableTrainPlatformCargo>, FWatch>>();
+		TSharedRef<int32> Lines = MakeShared<int32>(0);
+		FTimerHandle Handle;
+		World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [World, Watches, Lines]()
+		{
+			if (*Lines >= 1500)
+			{
+				return;
+			}
+			const double Now = World->GetTimeSeconds();
+			TArray<UObject*> Sources;
+			bool bGathered = false;
+			for (TActorIterator<AFGBuildableTrainPlatformCargo> It(World); It; ++It)
+			{
+				AFGBuildableTrainPlatformCargo* Base = *It;
+				if (!OpenStations::IsOurs(Base))
+				{
+					continue;
+				}
+				const ETrainPlatformDockingStatus Status = Base->GetDockingStatus();
+				const bool bBusy = Status == ETrainPlatformDockingStatus::ETPDS_Loading || Status == ETrainPlatformDockingStatus::ETPDS_Unloading;
+				FWatch& Watch = Watches->FindOrAdd(TWeakObjectPtr<AFGBuildableTrainPlatformCargo>(Base));
+				if (bBusy && !Watch.bBusy)
+				{
+					FString Skeletons;
+					for (const USkeletalMeshComponent* Mesh : TInlineComponentArray<USkeletalMeshComponent*>(Base))
+					{
+						const UAnimInstance* Anim = Mesh->GetAnimInstance();
+						Skeletons += FString::Printf(TEXT(" | %s drawn %d tick option %d anim %s (factory %d) montage %s"), *Mesh->GetName(),
+							Mesh->GetVisibleFlag() && !Mesh->bHiddenInGame ? 1 : 0, static_cast<int32>(Mesh->VisibilityBasedAnimTickOption),
+							*GetNameSafe(Anim ? Anim->GetClass() : nullptr), Cast<UFGFAnimInstanceFactory>(Anim) ? 1 : 0, *GetNameSafe(Anim ? Anim->GetCurrentActiveMontage() : nullptr));
+					}
+					UE_LOG(LogOpenStations, Log, TEXT("[OSSound] %s transfer starts (status %d) at %.2f s%s"), *Base->GetName(), static_cast<int32>(Status), Now, *Skeletons);
+					++*Lines;
+				}
+				Watch.bBusy = bBusy;
+				if (bBusy)
+				{
+					Watch.QuietAt = Now + 8.0;
+				}
+				else if (Now > Watch.QuietAt)
+				{
+					if (!Watch.Last.IsEmpty())
+					{
+						UE_LOG(LogOpenStations, Log, TEXT("[OSSound] %s watch ends at %.2f s"), *Base->GetName(), Now);
+						++*Lines;
+						Watch.Last.Empty();
+					}
+					continue;
+				}
+				if (!bGathered)
+				{
+					bGathered = true;
+					// AkAudio by name and its Blueprint-callable IsPlaying: this module doesn't link AkAudio (FactoryGame's public
+					// dependency brings its headers, not its import library; dev154 failed to link HasActiveEvents).
+					static UClass* const AkComponentClass = FindObject<UClass>(nullptr, TEXT("/Script/AkAudio.AkComponent"));
+					if (AkComponentClass)
+					{
+						GetObjectsOfClass(AkComponentClass, Sources, true, RF_ClassDefaultObject | RF_ArchetypeObject, EInternalObjectFlags::Garbage);
+					}
+				}
+				TArray<FString> Playing;
+				const FVector Center = Base->GetActorLocation();
+				for (UObject* Object : Sources)
+				{
+					USceneComponent* Source = Cast<USceneComponent>(Object);
+					UFunction* IsPlaying = Source ? Source->FindFunction(TEXT("IsPlaying")) : nullptr;
+					const FBoolProperty* Result = IsPlaying ? CastField<FBoolProperty>(IsPlaying->GetReturnProperty()) : nullptr;
+					if (!Result || IsPlaying->ParmsSize > 16 || Source->GetWorld() != World
+						|| FVector::DistSquared(Source->GetComponentLocation(), Center) > FMath::Square(4000.0))
+					{
+						continue;
+					}
+					// The only parameter is the bool return value: a zeroed buffer is its initialized state.
+					alignas(16) uint8 Parms[16] = {};
+					Source->ProcessEvent(IsPlaying, Parms);
+					if (Result->GetPropertyValue_InContainer(Parms))
+					{
+						Playing.Add(FString::Printf(TEXT("%s.%s"), *GetNameSafe(Source->GetOwner()), *Source->GetName()));
+					}
+				}
+				for (const USkeletalMeshComponent* Mesh : TInlineComponentArray<USkeletalMeshComponent*>(Base))
+				{
+					if (const UFGFAnimInstanceFactory* Anim = Cast<UFGFAnimInstanceFactory>(Mesh->GetAnimInstance()))
+					{
+						for (const TPair<UFGAnimNotify_AutoAkEvent*, FPlayingAudioEventInfo>& Event : Anim->mPlayingAudioEvents)
+						{
+							Playing.Add(FString::Printf(TEXT("anim event %s%s"), *GetNameSafe(Event.Key ? Event.Key->GetAudioEvent() : nullptr),
+								Event.Value.PlayingID != AK_INVALID_PLAYING_ID ? TEXT("") : TEXT(" (stopped)")));
+						}
+					}
+				}
+				Playing.Sort();
+				const FString Line = Playing.IsEmpty() ? FString(TEXT("nothing playing")) : FString::Join(Playing, TEXT(", "));
+				if (Line != Watch.Last)
+				{
+					Watch.Last = Line;
+					UE_LOG(LogOpenStations, Log, TEXT("[OSSound] %s status %d at %.2f s: %s"), *Base->GetName(), static_cast<int32>(Status), Now, *Line);
+					++*Lines;
+				}
+			}
+		}), 0.25f, true, 0.25f);
+		UE_LOG(LogOpenStations, Log, TEXT("[OSSound] watch started (net mode %d)"), static_cast<int32>(World->GetNetMode()));
 	}
 
 	/** Multiplayer tests: moves every non-local player onto the pad near a point, so the whole showcase is relevant to them. */
@@ -2738,6 +3745,25 @@ namespace
 		{
 			OSDevReport(*GLog, FString::Printf(TEXT("Showcase: moved %d joined player(s) onto the pad"), Moved));
 		}
+	}
+
+	/** Multiplayer tests (-OpenStationsShowcasePlayers=<n>): waits up to 5 minutes for n players, then calls Then. */
+	void OSDevWaitForPlayers(UWorld* World, const TCHAR* What, TFunction<void()> Then, double Started = 0.0)
+	{
+		int32 Wanted = 1;
+		FParse::Value(FCommandLine::Get(), TEXT("-OpenStationsShowcasePlayers="), Wanted);
+		const AGameStateBase* State = World->GetGameState();
+		const int32 Have = State ? State->PlayerArray.Num() : 0;
+		Started = Started > 0.0 ? Started : FPlatformTime::Seconds();
+		if (Have < Wanted && FPlatformTime::Seconds() - Started < 300.0)
+		{
+			UE_LOG(LogOpenStations, Log, TEXT("[Dev] %s: waiting for %d players (have %d)"), What, Wanted, Have);
+			FTimerHandle Wait;
+			World->GetTimerManager().SetTimer(Wait, FTimerDelegate::CreateWeakLambda(World, [World, What, Then, Started]() { OSDevWaitForPlayers(World, What, Then, Started); }), 2.0f, false);
+			return;
+		}
+		OSDevReport(*GLog, FString::Printf(TEXT("%s: starting with %d player(s) (%d wanted)"), What, Have, Wanted));
+		Then();
 	}
 
 	/** -OpenStationsShowcaseSave=<name>: saves the world, then calls Done (whether or not the save worked). */
@@ -3045,6 +4071,8 @@ namespace
 						if (Only.Stage(TEXT("parts")))
 						{
 							OSDevPartsCheck(World);
+							OSDevWallCheck(World);
+							OSDevSolidCheck(World);
 						}
 						auto Lights = [World, Focus, Directory, Only]()
 						{
@@ -3072,13 +4100,24 @@ namespace
 								Finish();
 							}
 						};
-						if (Only.Has(TEXT("train")))
+						auto Train = [World, Lights, Only]()
 						{
-							OSDevTrainTest(World, Lights);
+							if (Only.Has(TEXT("train")))
+							{
+								OSDevTrainTest(World, Lights);
+							}
+							else
+							{
+								Lights();
+							}
+						};
+						if (Only.Stage(TEXT("parts")))
+						{
+							OSDevCraneSlotCheck(World, [World, Train]() { OSDevBuildEffectCheck(World, Train); });
 						}
 						else
 						{
-							Lights();
+							Train();
 						}
 					});
 				}), 3.0f, false);
@@ -3131,8 +4170,14 @@ namespace
 				OSDevHideOutlines(Ticked);
 			}
 		});
-		GEngine->bUseFixedFrameRate = true;
-		GEngine->FixedFrameRate = OSDevFilmRate;
+		// -OpenStationsFilmListen: the same staging and camera at full speed, for a person to watch and listen (the loader
+		// sounds): no fixed frame rate and no frames, which slow the game to the frame saving and leave the sound ahead.
+		const bool bListen = FParse::Param(FCommandLine::Get(), TEXT("OpenStationsFilmListen"));
+		if (!bListen)
+		{
+			GEngine->bUseFixedFrameRate = true;
+			GEngine->FixedFrameRate = OSDevFilmRate;
+		}
 		// The player's use trace follows the view target (the film camera), so whatever the camera points at gets the
 		// look-at outline, and when that thing stops being usable (a car docking) the game's HideOutline rebuilds its
 		// render state and it's drawn a frame late (dev140: the "container blink" at the unload start was exactly this,
@@ -3170,6 +4215,22 @@ namespace
 		if (Cleared > 0)
 		{
 			UE_LOG(LogOpenStations, Log, TEXT("[Dev] FILM %s: cleared the look-at outline on %d component(s)"), *FPaths::GetCleanFilename(Directory), Cleared);
+		}
+		if (bListen)
+		{
+			FTimerHandle Handle;
+			World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [Clip, Seconds, Done]()
+			{
+				FWorldDelegates::OnWorldPostActorTick.Remove(Clip->Ticked);
+				if (AActor* Player = Clip->Player.Get())
+				{
+					Player->SetActorTickEnabled(Clip->bPlayerTickedBefore);
+				}
+				OSDevReport(*GLog, FString::Printf(TEXT("FILM %s LISTEN: %.0f s of game time in %.0f s"), *FPaths::GetCleanFilename(Clip->Directory), Seconds,
+					FPlatformTime::Seconds() - Clip->Started));
+				Done();
+			}), static_cast<float>(Seconds), false);
+			return;
 		}
 		Clip->Captured = UGameViewportClient::OnScreenshotCaptured().AddLambda([Clip](int32 Width, int32 Height, const TArray<FColor>& Colors)
 		{
@@ -3383,8 +4444,9 @@ namespace
 	}
 
 	/**
-	 * Under-track film: cuts to a close-up of the joint between the two bases' cars (the unloading car's back coupler and the
-	 * loading car's front one) while either lift's couplers unhitch or rehitch, and back to the wide shot (Wide) otherwise.
+	 * Under-track film: cuts to a close-up of the joint between two bases' vehicles (Unload's and Load's: the unloading car's
+	 * back coupler and the loading car's front one; or, with the station as Load, the locomotive's joint) while either
+	 * lift's couplers unhitch or rehitch, and back to the wide shot (Wide) otherwise.
 	 * Follows the lifts' own state each frame, after the actors' tick (the poses are this frame's) and before the frame is
 	 * drawn. Returns the stop: the cuts end and the close-up camera goes; the view is left on the wide shot.
 	 */
@@ -3427,15 +4489,15 @@ namespace
 				// The joint: between the two wagons nearest the bases' middle (each docks off centre, the same way). Seen
 				// from the wide shot's side of the track, 45 degrees down, close enough for both coupler heads.
 				const FVector Middle = (WeakUnload->GetActorLocation() + WeakLoad->GetActorLocation()) / 2.0;
-				TArray<const AFGFreightWagon*> Near;
-				for (TActorIterator<AFGFreightWagon> It(Here); It; ++It)
+				TArray<const AFGRailroadVehicle*> Near;
+				for (TActorIterator<AFGRailroadVehicle> It(Here); It; ++It)
 				{
 					if (FVector::Dist(It->GetActorLocation(), Middle) < 2000.0)
 					{
 						Near.Add(*It);
 					}
 				}
-				Near.Sort([&Middle](const AFGFreightWagon& A, const AFGFreightWagon& B)
+				Near.Sort([&Middle](const AFGRailroadVehicle& A, const AFGRailroadVehicle& B)
 				{
 					return FVector::DistSquared(A.GetActorLocation(), Middle) < FVector::DistSquared(B.GetActorLocation(), Middle);
 				});
@@ -3448,8 +4510,8 @@ namespace
 					New->GetCameraComponent()->SetFieldOfView(55.0f);
 					*Close = New;
 				}
-				OSDevReport(*GLog, FString::Printf(TEXT("FILM close-up at the cars' joint %s (%d wagon(s) near the bases' middle)"),
-					*OSDevVec(Joint.GetLocation()), Near.Num()));
+				OSDevReport(*GLog, FString::Printf(TEXT("FILM close-up at the joint %s of %s and %s (%d vehicle(s) near the bases' middle)"),
+					*OSDevVec(Joint.GetLocation()), *GetNameSafe(Near.Num() > 0 ? Near[0] : nullptr), *GetNameSafe(Near.Num() > 1 ? Near[1] : nullptr), Near.Num()));
 			}
 			if (ACameraActor* View = bWant ? Close->Get() : Wide->Get())
 			{
@@ -3491,9 +4553,29 @@ namespace
 			FTimerHandle Handle;
 			World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [What]() { What(); }), Delay, false);
 		};
-		auto BeforeDock = [World, Chain, Directory, Prefix, Stage, Camera, After](TFunction<void()> Dock)
+		auto BeforeDock = [World, Chain, Directory, Prefix, Stage, Camera, After](TFunction<void()> DockNow)
 		{
+			float CutAfter = 0.0f;
+			FParse::Value(FCommandLine::Get(), TEXT("-OpenStationsFilmCut="), CutAfter);
+			float CancelAfter = 0.0f;
+			FParse::Value(FCommandLine::Get(), TEXT("-OpenStationsFilmCancel="), CancelAfter);
+			const TFunction<void()> Dock = [World, Chain, After, DockNow, CutAfter, CancelAfter]()
+			{
+				DockNow();
+				if (CancelAfter > 0.0f)
+				{
+					After(CancelAfter, [Chain]() { OSDevCancelDocking(Chain[1]); });
+				}
+				if (CutAfter > 0.0f)
+				{
+					After(CutAfter, [World, Chain]() { OSDevCutTransfer(World, { Chain[1], Chain[2] }); });
+				}
+			};
 			*Stage = 1;
+			if (FParse::Param(FCommandLine::Get(), TEXT("OpenStationsFilmPaint")))
+			{
+				OSDevPaintBases(World, Chain);
+			}
 			if (AFGCharacterPlayer* Player = OSDevFirstPlayer(World))
 			{
 				if (Player->IsBuildGunEquipped())
@@ -3503,6 +4585,8 @@ namespace
 				// Out of the picture: behind the camera, further along the track's far side.
 				Player->TeleportTo(Chain[1]->GetActorTransform().TransformPosition(FVector(5500.0, -1500.0, 300.0)), FRotator::ZeroRotator);
 			}
+			// Multiplayer tests: joined players stand there too, so the filmed bases are relevant to them.
+			OSDevBringPlayers(World, Chain[1]->GetActorTransform().TransformPosition(FVector(5500.0, -1500.0, 300.0)));
 			const bool bOver = FParse::Param(FCommandLine::Get(), TEXT("OpenStationsFilmOver"));
 			const bool bUnder = FParse::Param(FCommandLine::Get(), TEXT("OpenStationsFilmUnder"));
 			if (bOver || bUnder || FParse::Param(FCommandLine::Get(), TEXT("OpenStationsFilmCrane")))
@@ -3513,8 +4597,11 @@ namespace
 				After(5.0f, [World, Chain, Directory, Prefix, Stage, Camera, After, Dock, bOver, bUnder]()
 				{
 					// Under-track: cut-ins of the couplers (un)hitching between the two cars, the wide shot otherwise.
-					const TFunction<void()> StopCuts = bUnder ? OSDevFilmUnderCuts(World, Chain[1], Chain[2], Camera) : TFunction<void()>([]() {});
-					OSDevFilmRecord(World, FPaths::Combine(Directory, Prefix + (bOver ? TEXT("-over") : bUnder ? TEXT("-under") : TEXT("-crane"))), 31.0, [World, Stage, Camera, StopCuts]()
+					// The freight clip shows the cars' joint, the fluid clip the locomotive's: the couplers move the same on both.
+					const TFunction<void()> StopCuts = bUnder ? OSDevFilmUnderCuts(World, Chain[1], Prefix == TEXT("fluid") ? Chain[0] : Chain[2], Camera)
+						: TFunction<void()>([]() {});
+					OSDevFilmRecord(World, FPaths::Combine(Directory, Prefix + (bOver ? TEXT("-over") : bUnder ? TEXT("-under") : TEXT("-crane"))),
+						FParse::Param(FCommandLine::Get(), TEXT("OpenStationsSelfDrive")) ? 46.0 : 31.0, [World, Stage, Camera, StopCuts]()
 					{
 						StopCuts();
 						OSDevFilmLookAt(World, nullptr, Camera);
@@ -5543,6 +6630,151 @@ namespace
 		UE_LOG(LogOpenStations, Log, TEXT("OPENSTATIONS RELOAD DONE"));
 	}
 
+	/** What the two rounds of OSDevRound found, to compare them; lives as long as the process. */
+	struct FOSDevRounds
+	{
+		int32 Round = 0;
+		TMap<FString, int32> Meshes;   // round 1: every mesh (with its material) on our buildables and how often
+	};
+	FOSDevRounds GOSDevRounds;
+
+	/** Plays every loader sound once at the player; returns how many were posted. */
+	int32 OSDevPlayAllCues(UWorld* World)
+	{
+		using OpenStations::LoaderSounds::ECue;
+		const AFGCharacterPlayer* Player = OSDevFirstPlayer(World);
+		int32 Posted = 0;
+		for (uint8 Cue = 0; Player && Cue < static_cast<uint8>(ECue::Count); ++Cue)
+		{
+			Posted += OpenStations::LoaderSounds::Play(World, static_cast<ECue>(Cue), Player->GetActorLocation(), 1.0f) ? 1 : 0;
+		}
+		return Posted;
+	}
+
+	void OSDevRoundsDone(const TCHAR* Failed = nullptr)
+	{
+		if (Failed)
+		{
+			OSDevReport(*GLog, FString::Printf(TEXT("ROUNDS menu FAIL: %s"), Failed));
+		}
+		UE_LOG(LogOpenStations, Log, TEXT("OPENSTATIONS ROUNDS DONE"));
+	}
+
+	/** The way back in: 20 s in the main menu, a garbage collection, then the save is loaded again. */
+	void OSDevRoundsMenu(UFGGameInstance* Instance)
+	{
+		FString Save;
+		FParse::Value(FCommandLine::Get(), TEXT("-OpenStationsRoundsSave="), Save);
+		FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([WeakInstance = TWeakObjectPtr<UFGGameInstance>(Instance), Save, Seconds = 0, InMenu = 0](float) mutable
+		{
+			const UFGGameInstance* Here = WeakInstance.Get();
+			if (!Here || ++Seconds > 180)
+			{
+				OSDevRoundsDone(TEXT("the main menu wasn't reached"));
+				return false;
+			}
+			const AFGGameMode* Mode = Here->GetWorld() ? Here->GetWorld()->GetAuthGameMode<AFGGameMode>() : nullptr;
+			InMenu = Mode && Mode->IsMainMenuGameMode() ? InMenu + 1 : 0;
+			if (InMenu == 20)
+			{
+				GEngine->ForceGarbageCollection(true);
+			}
+			if (InMenu < 24)
+			{
+				return true;
+			}
+			OSDevReport(*GLog, FString::Printf(TEXT("ROUNDS menu PASS: reached after %d s; %d loader sound(s) unloaded there"), Seconds - InMenu,
+				OpenStations::LoaderSounds::DevUnloadedEvents()));
+			GEngine->DeferredCommands.Add(FString::Printf(TEXT("open Persistent_Level?loadgame=%s?listen"), *Save));
+			return false;
+		}), 1.0f);
+	}
+
+	/**
+	 * Two worlds in one game process (-OpenStationsDevRounds, with -OpenStationsRoundsSave=<the save that is loaded>): every loader
+	 * sound plays, back to the main menu, the same save again, every sound must play again and our buildables must have the same meshes.
+	 * Sounds the game unloads in the same world (garbage collection) are logged and must play again too.
+	 */
+	void OSDevRound(UWorld* World)
+	{
+		const int32 Round = GOSDevRounds.Round;
+		constexpr int32 AllCues = static_cast<int32>(OpenStations::LoaderSounds::ECue::Count);
+		TMap<FString, int32> Meshes;
+		int32 Buildables = 0, Parts = 0, Empty = 0;
+		for (TActorIterator<AFGBuildable> It(World); It; ++It)
+		{
+			if (!OpenStations::IsOurs(*It))
+			{
+				continue;
+			}
+			++Buildables;
+			TInlineComponentArray<UStaticMeshComponent*> Components(*It);
+			for (const UStaticMeshComponent* Component : Components)
+			{
+				++Parts;
+				Empty += Component->GetStaticMesh() ? 0 : 1;
+				// Plain names: parts made at run time are numbered differently in every world. The material's base, for the same reason.
+				UMaterialInterface* Material = Component->GetMaterial(0);
+				Meshes.FindOrAdd(FString::Printf(TEXT("%s %s: %s, %s"), *It->GetClass()->GetName(), *Component->GetFName().GetPlainNameString(),
+					*GetNameSafe(Component->GetStaticMesh()), *GetNameSafe(Material ? Material->GetBaseMaterial() : nullptr)))++;
+			}
+		}
+		const int32 Unloaded = OpenStations::LoaderSounds::DevUnloadedEvents();
+		const int32 Posted = OSDevPlayAllCues(World);
+		OSDevReport(*GLog, FString::Printf(TEXT("ROUNDS sounds, world %d %s: %d of %d posted, %d had been unloaded before"), Round,
+			Posted == AllCues ? TEXT("PASS") : TEXT("FAIL"), Posted, AllCues, Unloaded));
+		OSDevReport(*GLog, FString::Printf(TEXT("ROUNDS world %d: %d buildables of ours, %d mesh parts, %d of them empty"), Round, Buildables, Parts, Empty));
+		if (Round > 1)
+		{
+			int32 Differ = 0;
+			for (const TPair<FString, int32>& Mesh : GOSDevRounds.Meshes)
+			{
+				if (Meshes.FindRef(Mesh.Key) != Mesh.Value && ++Differ <= 20)
+				{
+					OSDevReport(*GLog, FString::Printf(TEXT("ROUNDS mesh differs: %s, %d then, %d now"), *Mesh.Key, Mesh.Value, Meshes.FindRef(Mesh.Key)));
+				}
+			}
+			for (const TPair<FString, int32>& Mesh : Meshes)
+			{
+				if (!GOSDevRounds.Meshes.Contains(Mesh.Key) && ++Differ <= 20)
+				{
+					OSDevReport(*GLog, FString::Printf(TEXT("ROUNDS mesh differs: %s, 0 then, %d now"), *Mesh.Key, Mesh.Value));
+				}
+			}
+			OSDevReport(*GLog, FString::Printf(TEXT("ROUNDS meshes %s: %d kinds in the first world, %d differ in the second"),
+				Differ == 0 && Parts > 0 ? TEXT("PASS") : TEXT("FAIL"), GOSDevRounds.Meshes.Num(), Differ));
+			FTimerHandle Handle;
+			World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, []() { OSDevRoundsDone(); }), 5.0f, false);
+			return;
+		}
+		GOSDevRounds.Meshes = MoveTemp(Meshes);
+		// The sounds are over after 1 s; then a garbage collection in the running world, and all of them again.
+		FTimerHandle Handle;
+		World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, []() { GEngine->ForceGarbageCollection(true); }), 6.0f, false);
+		FTimerHandle AgainHandle;
+		World->GetTimerManager().SetTimer(AgainHandle, FTimerDelegate::CreateWeakLambda(World, [World]()
+		{
+			const int32 Gone = OpenStations::LoaderSounds::DevUnloadedEvents();
+			const int32 Again = OSDevPlayAllCues(World);
+			OSDevReport(*GLog, FString::Printf(TEXT("ROUNDS sounds, after a garbage collection %s: %d of %d posted, %d had been unloaded before"),
+				Again == AllCues ? TEXT("PASS") : TEXT("FAIL"), Again, AllCues, Gone));
+		}), 10.0f, false);
+		FTimerHandle MenuHandle;
+		World->GetTimerManager().SetTimer(MenuHandle, FTimerDelegate::CreateWeakLambda(World, [World]()
+		{
+			UFGGameInstance* Instance = Cast<UFGGameInstance>(World->GetGameInstance());
+			APlayerController* Controller = World->GetFirstPlayerController();
+			if (!Instance || !Controller)
+			{
+				OSDevRoundsDone(TEXT("no game instance or player"));
+				return;
+			}
+			OSDevRoundsMenu(Instance);
+			OSDevReport(*GLog, TEXT("ROUNDS back to the main menu"));
+			UFGBlueprintFunctionLibrary::TravelToMainMenu(Controller);
+		}), 16.0f, false);
+	}
+
 	void OSDevPortHookup(UWorld* World)
 	{
 		OSDevUnlockTrains(World, *GLog);
@@ -5586,7 +6818,11 @@ namespace
 						for (const USceneComponent* Other : BasePorts)
 						{
 							const FVector Theirs = Base->GetActorTransform().InverseTransformPosition(Other->GetComponentLocation());
-							Rank += Theirs.X < Mine.X - 1.0 || (FMath::Abs(Theirs.X - Mine.X) <= 1.0 && Theirs.Z < Mine.Z - 1.0) ? 1 : 0;
+							const bool bSameX = FMath::Abs(Theirs.X - Mine.X) <= 1.0;
+							Rank += Theirs.X < Mine.X - 1.0 || (bSameX && Theirs.Z < Mine.Z - 1.0) ? 1 : 0;
+							// Two ports in a row across the base (FluidBelow): the far end of the one behind (lower Y) goes further
+							// from the base's middle, or its pipe runs under the other port and blocks the look at it (to dev170).
+							Rank += bSameX && FMath::Abs(Theirs.Z - Mine.Z) <= 1.0 && (Mine.X > 0.0 ? Theirs.Y > Mine.Y + 1.0 : Theirs.Y < Mine.Y - 1.0) ? 1 : 0;
 						}
 						FOSDevHookup& Hookup = Hookups->AddDefaulted_GetRef();
 						Hookup.Base = Base;
@@ -5952,6 +7188,14 @@ namespace
 									Under.EyeOffset = Base->GetActorRightVector() * 2600.0 - Base->GetActorForwardVector() * 1800.0 - FVector(0.0, 0.0, 2400.0);
 									Shots.Add(Under);
 								}
+								if (Name.Contains(TEXT("OverSide")) || Name.Contains(TEXT("UnderSide")))
+								{
+									// Close, along the wall: two ports with their belts or pipes going into the housings.
+									FOSDevShot Close;
+									Close.Target = Base->GetActorTransform().TransformPosition(FVector(-450.0, 430.0, Name.Contains(TEXT("Under")) ? -420.0 : 1180.0));
+									Close.EyeOffset = Base->GetActorForwardVector() * 450.0 + Base->GetActorRightVector() * 520.0 + FVector(0.0, 0.0, 180.0);
+									Shots.Add(Close);
+								}
 								OSDevReport(*GLog, FString::Printf(TEXT("HOOKUP shot(s) up to %02d: %s"), Shots.Num() - 1, *Name));
 							}
 							OSDevShoot(World, Shots, Directory, 0, [World, Bases]()
@@ -6124,10 +7368,11 @@ namespace
 				}
 				OSDevFilmTrain(World, *Freight, Directory, TEXT("freight"), [World, Directory, Fluid, RestoreRendering]()
 				{
-					OSDevFilmTrain(World, *Fluid, Directory, TEXT("fluid"), [RestoreRendering]()
+					OSDevFilmTrain(World, *Fluid, Directory, TEXT("fluid"), [World, RestoreRendering]()
 					{
 						RestoreRendering();
-						UE_LOG(LogOpenStations, Log, TEXT("OPENSTATIONS FILM DONE"));
+						// The world with both trains, for the dedicated server tests.
+						OSDevSaveIfAsked(World, []() { UE_LOG(LogOpenStations, Log, TEXT("OPENSTATIONS FILM DONE")); });
 					});
 				});
 			};
@@ -6210,6 +7455,11 @@ void OpenStations::Dev::Install()
 				OSDevReport(*GLog, FString::Printf(TEXT("LIGHTS server: %s"), *OSDevViewState(World)));
 			}), 4.5f, false);
 		})));
+	GOSDevCommands.Add(Console.RegisterConsoleCommand(TEXT("OpenStations.Dev.Train"), TEXT("Open Stations: docks the train standing at one of our stations (loaded test saves)"),
+		FConsoleCommandWithWorldArgsAndOutputDeviceDelegate::CreateLambda([](const TArray<FString>&, UWorld* World, FOutputDevice& Ar)
+		{
+			if (OSDevIsServer(World, Ar)) { OSDevTrainAgain(World); }
+		})));
 	UE_LOG(LogOpenStations, Log, TEXT("Development commands installed (OpenStations.Dev.*)"));
 }
 
@@ -6218,6 +7468,11 @@ void OpenStations::Dev::OnClientWorldReady(UWorld* World)
 	if (World && World->GetNetMode() == NM_Client && FParse::Param(FCommandLine::Get(), TEXT("OpenStationsClientWatch")))
 	{
 		OSDevClientWatch(World);
+	}
+	if (World && World->IsGameWorld() && !World->IsNetMode(NM_DedicatedServer) && (FParse::Param(FCommandLine::Get(), TEXT("OpenStationsSoundWatch"))
+		|| FParse::Param(FCommandLine::Get(), TEXT("OpenStationsDevFilm")) || FParse::Param(FCommandLine::Get(), TEXT("OpenStationsClientWatch"))))
+	{
+		OSDevSoundWatch(World);
 	}
 }
 
@@ -6300,6 +7555,14 @@ void OpenStations::Dev::OnWorldReady(UWorld* World)
 		World->GetTimerManager().SetTimer(ReloadHandle, FTimerDelegate::CreateWeakLambda(World, [World]() { OSDevReloadCheck(World); }), 40.0f, false);
 		UE_LOG(LogOpenStations, Log, TEXT("[Dev] Reload check scheduled in 40 s"));
 	}
+	if (World && World->GetNetMode() != NM_Client && FParse::Param(FCommandLine::Get(), TEXT("OpenStationsDevRounds")))
+	{
+		// After the reload check (40 s), which runs in both worlds when its flag is given too.
+		++GOSDevRounds.Round;
+		FTimerHandle RoundHandle;
+		World->GetTimerManager().SetTimer(RoundHandle, FTimerDelegate::CreateWeakLambda(World, [World]() { OSDevRound(World); }), 50.0f, false);
+		UE_LOG(LogOpenStations, Log, TEXT("[Dev] World %d: sounds and meshes checked in 50 s"), GOSDevRounds.Round);
+	}
 	if (World && World->GetNetMode() != NM_Client && FParse::Param(FCommandLine::Get(), TEXT("OpenStationsDevStatusAfterLoad")))
 	{
 		// Converter tests: once the loaded save has settled, dump every Open Stations buildable and take one
@@ -6347,7 +7610,7 @@ void OpenStations::Dev::OnWorldReady(UWorld* World)
 	FTimerHandle Handle;
 	World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [World, bFilm, bPortLook, bHookup, bHoloLook, bIcons, bBuildMenu]()
 	{
-		bFilm ? OSDevFilm(World) : bPortLook ? OSDevPortLook(World) : bHookup ? OSDevPortHookup(World) : bHoloLook ? OSDevHoloLook(World)
+		bFilm ? OSDevWaitForPlayers(World, TEXT("Film"), [World]() { OSDevFilm(World); }) : bPortLook ? OSDevPortLook(World) : bHookup ? OSDevPortHookup(World) : bHoloLook ? OSDevHoloLook(World)
 			: bIcons ? OSDevIcons(World) : bBuildMenu ? OSDevBuildMenu(World) : OSDevShowcase(World);
 	}), 15.0f, false);
 	UE_LOG(LogOpenStations, Log, TEXT("[Dev] %s scheduled in 15 s"), bFilm ? TEXT("Film") : bPortLook ? TEXT("Port look") : bHookup ? TEXT("Port hookup")

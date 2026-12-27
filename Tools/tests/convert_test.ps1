@@ -141,7 +141,7 @@ try {
   }
   "result: $result after $([int]((Get-Date) - $start).TotalSeconds) s"
   if ($auto) { Copy-Item $auto.FullName "$Out\converted_autosave.sav" -Force; "kept the converted autosave ($($auto.Length) B)" }
-  $bak = Get-ChildItem $SaveDir -Filter "${LoadName}_before_OpenStations.sav" -ErrorAction SilentlyContinue
+  $bak = Get-ChildItem $SaveDir -Filter "${LoadName}_before_OpenStations*.sav" -ErrorAction SilentlyContinue | Select-Object -First 1
   if ($bak) { "pre-conversion backup written: $($bak.Name) ($($bak.Length) B, source $((Get-Item "$SaveDir\$LoadName.sav").Length) B)" } else { 'no pre-conversion backup file' }
   Get-ChildItem $SaveDir -Filter "${NewSession}*.sav" -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Force; "removed test save (game running): $($_.Name)" }
   Start-Sleep -Seconds 2

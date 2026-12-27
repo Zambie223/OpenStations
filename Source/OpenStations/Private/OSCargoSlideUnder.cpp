@@ -2,8 +2,13 @@
 // The cycle (when each way runs, the hand-over to vanilla) is UOSCargoSlideComponent's.
 //
 // One way (in: the car arrives loaded and leaves empty; out: the reverse):
-// - The car's couplers unhitch where they are seen: a latch knock, a short pull back, the head dropping to hang from its
-//   root; after the lift is up, the reverse. The neighbours' couplers stay as they are (other cars' meshes).
+// - The car's couplers unhitch where they are seen, as knuckle couplers do: while still coupled, a pin puller at each pit
+//   end (a mast that comes up out of the end wall beside the coupling) swings its boom over the coupling, hooks the
+//   coupler's lock pin and pulls it up, then swings back and sinks out of the train's way; the car goes down 55 cm, its
+//   coupler level, until the head is clear below the neighbour's (the heads don't overlap in plan, so it slides straight
+//   out); there it stops, the knuckle opens, the coupler pulls back 10 cm and folds down, and the car goes on down. Coming
+//   back: it stops 55 cm down, the coupler folds up and pushes in, the knuckle shuts, the car slides up into place and
+//   the pin drops. The neighbours' couplers stay as they are.
 // - A copy of the car (runtime cuts of the vanilla car: frame, stakes, couplers; the real car hidden) goes down on a lift
 //   deck with the base's own track (its lightweight instances moved; mRailroadTrack).
 // - Roller covers run out from drums along the pit's long rims and shut over it; the container goes (or comes) under them;
@@ -19,6 +24,7 @@
 
 #include "OpenStationsLog.h"
 #include "OSCargoSlideShared.h"
+#include "OSLoaderSounds.h"
 #include "OSRuntimeSlice.h"
 
 #include "Buildables/FGBuildable.h"
@@ -52,15 +58,22 @@ namespace
 	// ---- The car (car frame, cm) ----
 	constexpr double CarHalfLength = 754.0;                   // the body's ends
 	constexpr double CouplerPivotX = 750.0, CouplerPivotZ = 237.0;   // Loader_CarCoupler* origin (OSRuntimeSlice.cpp)
-	// Unhitching where it is seen (drawn into the body, the coupler just vanished, dev80; folded aside it went under the
-	// car's end deck, dev82): a latch knock, a short pull back, then the head drops and hangs from its root like a loose
-	// drawbar; rehitching swings it back up into the neighbour's head, pushes in and knocks. The head is 64 long from its
-	// root, -23..24 in Z about it; hanging 80 degrees down from a root pulled back 10, it spans X 716..775 (its top face
-	// swings outward): clear of the neighbour's tip (786) as the car goes down and of the pit's end walls (776, 1 cm), and
-	// seen below the car's end (754).
-	constexpr double CouplerRetract = 10.0;                   // tip 814 -> 804, still in the neighbour's head
-	constexpr double CouplerDroopDeg = 80.0;
-	constexpr double CouplerKickDeg = 6.0;                    // the latch knock, aside and back
+	// Unhitching: the coupler folds down only once its head is clear
+	// below the neighbour's, and its knuckle opens first, so nothing passes through the neighbour's head. Folded 85 degrees
+	// from a root pulled back 10 with the knuckle open, it reaches X 768.8, short of the pit's end wall (776).
+	constexpr double CouplerRetract = 10.0;
+	constexpr double CouplerDroopDeg = 85.0;
+	constexpr double UnderClearDepth = 55.0;                  // the head (Z 214..261) clear below the neighbour's
+	// The knuckle turns on its pin (coupler frame: front X 50, Y 18; the back coupler's turned about Z), opening outward.
+	constexpr double KnucklePinX = 50.0, KnucklePinY = 18.0, KnuckleOpenDeg = 38.0;
+	// The lock pin (ours only, on the copy): on the head's middle line, its top 2 cm under the head's top (car Z 260.7)
+	// while locked, so a parked car looks as vanilla; pulled up 14 to unlatch. A 5 cm rod with a lifting eye on top.
+	constexpr double LockPinX = 28.0, LockPinTopZ = 21.7, LockPinRaise = 14.0, LockPinHalf = 2.6, LockPinLength = 12.0;
+	constexpr double LockEyeHalfX = 5.0, LockEyeHalfY = 2.0, LockEyeDrop = 8.0;
+	// The cut face at the coupler's back (car X 740.8) is the drawbar's end: the bar measured at car X 740, Y -18.2..20.2,
+	// Z 220.5..254.9 (the slicer's source mesh). The cap is that size, not the head's (the head's outline showed as a collar
+	// around the bar once the coupler folded, dev102).
+	constexpr double BarCentreY = 1.0, BarWidth = 38.4, BarCentreZ = 0.7, BarHeight = 34.4;   // coupler frame (front)
 	/** Sanity limit on the car's measured offset along the track (the end walls follow it). */
 	constexpr double UnderMaxCarOffset = 200.0;
 
@@ -72,14 +85,31 @@ namespace
 	constexpr int32 CoverSlats = 6;
 	constexpr double CoverZ0 = -14.0, CoverZ1 = -4.0;
 	constexpr double RamX = 500.0, RamY = 170.0, SleeveHalf = 30.0, PistonHalf = 20.0, SleeveTopZ = -880.0;
+	// The pin pullers (base frame; the -X end's turned about Z): a mast on the end wall's inner edge (the covers end at the
+	// pit's end - 5, X 771 from the car), between the car bodies (754..846 at the 1600 car pitch) and beside the coupling
+	// (heads |Y| <= 37); a boom from its top that tips about X, upright when parked, flat over the pin when in (turning
+	// about the post swept through the neighbour car's end); a line and hook from the boom's tip down to the pin's eye.
+	// The mast stands inside the car's width, so it is up only while a docked car is worked: it comes up out of the end
+	// wall with the boom upright and sinks back, the boom's tip under the rails (dev164: always up, a train would run
+	// through it, and the parked boom stood out above the cars).
+	constexpr double PostX = 779.0, PostHalfX = 7.0, PostY = 190.0, PostHalfY = 8.0, BoomZ = 330.0, BoomHalf = 4.0;
+	constexpr double PostSunkZ = PitTopZ - PostY - BoomHalf * 2.0 - 10.0;   // the boom's pivot, sunk (-268): its upright tip at -78
+	constexpr double HookHalf = 1.5, HookClawHalfX = 5.0, HookClawHeight = 3.0;
 
 	// ---- The timeline (seconds at full speed; a shorter way runs all of it faster) ----
-	// Unhitch: knock 0.1..0.35, pull back 0.4..0.7, drop 0.75..1.35. Rehitch after the lift is up: raise, push in, knock.
-	constexpr double Knock0 = 0.1, Knock1 = 0.35, Pull0 = 0.4, Pull1 = 0.7, Drop0 = 0.75, Drop1 = 1.35;
-	constexpr double Down0 = 1.5, Down1 = 5.0, Shut0 = 5.1, Shut1 = 6.0, SwapAt = 6.4, Open0 = 6.8, Open1 = 7.7;
-	constexpr double Up0 = 8.4, Up1 = 11.9, Raise0 = 11.95, Raise1 = 12.45, Push0 = 12.5, Push1 = 12.85;
-	constexpr double Latch0 = 12.88, Latch1 = 13.13;
-	constexpr double UnderHalf = 13.2;
+	// The puller: mast up, boom in, hook down onto the eye, pin up, hook up, boom back, mast down (the car starts down
+	// meanwhile: the boom turns in the gap between the cars, the mast beside them).
+	constexpr double PostUp0 = 0.0, PostUp1 = 0.9;
+	constexpr double BoomIn0 = 0.9, BoomIn1 = 1.5, HookDown0 = 1.5, HookDown1 = 1.8, PinUp0 = 1.8, PinUp1 = 2.1;
+	constexpr double HookUp0 = 2.1, HookUp1 = 2.3, BoomOut0 = 2.3, BoomOut1 = 2.9, PostDown0 = 2.9, PostDown1 = 3.8;
+	// Down 55, stop: knuckle opens, pull back, fold down; on down. Covers shut, the load changes hands, covers open.
+	constexpr double Clear0 = 2.4, Clear1 = 3.4, KnuckleOpen0 = 3.45, KnuckleOpen1 = 3.9, Pull0 = 3.9, Pull1 = 4.15;
+	constexpr double Fold0 = 4.15, Fold1 = 4.75, Down0 = 4.8, Down1 = 7.3;
+	constexpr double Shut0 = 7.4, Shut1 = 8.3, SwapAt = 8.7, Open0 = 9.1, Open1 = 10.0;
+	// Up to 55, stop: fold up, push in, knuckle shuts; up into place; the pin drops.
+	constexpr double Up0 = 10.7, Up1 = 13.2, Unfold0 = 13.25, Unfold1 = 13.85, Push0 = 13.85, Push1 = 14.1;
+	constexpr double KnuckleShut0 = 14.15, KnuckleShut1 = 14.6, Home0 = 14.65, Home1 = 15.65, PinDrop0 = 15.7, PinDrop1 = 15.85;
+	constexpr double UnderHalf = 15.9;
 
 	double UnderRamp(double Time, double From, double To)
 	{
@@ -155,17 +185,17 @@ UOSCargoSlideComponent::FUnderPose UOSCargoSlideComponent::UnderPoseAt(double Se
 	const double Way = FMath::Max(SlideTime, 0.01);
 	const double U = FMath::Clamp(Way < UnderHalf ? Seconds * UnderHalf / Way : Seconds, 0.0, UnderHalf);
 	FUnderPose Out;
-	const auto Knock = [U](double From, double To)
-	{
-		const double Middle = (From + To) * 0.5;
-		return UnderRamp(U, From, Middle) - UnderRamp(U, Middle, To);
-	};
-	Out.Swing = CouplerKickDeg * (Knock(Knock0, Knock1) + Knock(Latch0, Latch1));
-	// The drop falls (eased in only, like a weight let go); the raise is driven (eased both ways).
-	const double Fall = FMath::Clamp((U - Drop0) / (Drop1 - Drop0), 0.0, 1.0);
-	Out.Droop = CouplerDroopDeg * (Fall * Fall - UnderRamp(U, Raise0, Raise1));
+	Out.Post = UnderRamp(U, PostUp0, PostUp1) - UnderRamp(U, PostDown0, PostDown1);
+	Out.Boom = UnderRamp(U, BoomIn0, BoomIn1) - UnderRamp(U, BoomOut0, BoomOut1);
+	Out.Hook = UnderRamp(U, HookDown0, HookDown1) - UnderRamp(U, HookUp0, HookUp1);
+	// The pin drops (eased in only, like a weight let go); everything else is driven (eased both ways).
+	const double Drop = FMath::Clamp((U - PinDrop0) / (PinDrop1 - PinDrop0), 0.0, 1.0);
+	Out.Pin = UnderRamp(U, PinUp0, PinUp1) - Drop * Drop;
+	Out.Knuckle = UnderRamp(U, KnuckleOpen0, KnuckleOpen1) - UnderRamp(U, KnuckleShut0, KnuckleShut1);
 	Out.Retract = UnderRamp(U, Pull0, Pull1) - UnderRamp(U, Push0, Push1);
-	Out.Depth = UnderDepth * (UnderRamp(U, Down0, Down1) - UnderRamp(U, Up0, Up1));
+	Out.Droop = CouplerDroopDeg * (UnderRamp(U, Fold0, Fold1) - UnderRamp(U, Unfold0, Unfold1));
+	Out.Depth = UnderClearDepth * (UnderRamp(U, Clear0, Clear1) - UnderRamp(U, Home0, Home1))
+		+ (UnderDepth - UnderClearDepth) * (UnderRamp(U, Down0, Down1) - UnderRamp(U, Up0, Up1));
 	Out.Covers = UnderRamp(U, Shut0, Shut1) - UnderRamp(U, Open0, Open1);
 	Out.bLoaded = bOut ? U >= SwapAt : U < SwapAt;
 	return Out;
@@ -196,7 +226,7 @@ void UOSCargoSlideComponent::EnsureUnderLoader()
 	}
 	// The pit in place of the box, whose collision stays as the floor over it. The base's own container sits in that box
 	// (vanilla shows it there once the base holds one); with the box gone it stood in the pit, and the empty car came up
-	// through it (dev83, user). The lift's own copy (Box) carries the load instead.
+	// through it (dev83). The lift's own copy (Box) carries the load instead.
 	Station->SetHiddenInGame(true);
 	LoaderSetHidden(StationCargo.Get(), true);
 	const auto MakeInstances = [this, Owner](UStaticMesh* Mesh)
@@ -344,6 +374,91 @@ void UOSCargoSlideComponent::AnimateUnder(double Seconds, bool bOut)
 	LoaderSetHidden(Box, false);
 }
 
+void UOSCargoSlideComponent::AddUnderCues(const FUnderPose& Before, TArray<FCue>& Out) const
+{
+	using OpenStations::LoaderSounds::ECue;
+	const auto Add = [&Out](ECue Cue, float Seconds) { Out.Emplace(static_cast<uint8>(Cue), Seconds); };
+	const auto Rose = [](double Old, double New, double Level) { return Old <= Level && New > Level; };
+	const auto Fell = [](double Old, double New, double Level) { return Old >= Level && New < Level; };
+	const FUnderPose& Now = UnderPose;
+	// The puller: the mast coming up and sinking, the boom swinging in and back, the hook taking the pin, the pin pulled
+	// and dropping home.
+	if (Rose(Before.Post, Now.Post, 0.0))
+	{
+		Add(ECue::TraverseOut, float(PostUp1 - PostUp0));
+	}
+	if (Fell(Before.Post, Now.Post, 1.0))
+	{
+		Add(ECue::TraverseIn, float(PostDown1 - PostDown0));
+	}
+	if (Rose(Before.Boom, Now.Boom, 0.0))
+	{
+		Add(ECue::TraverseOut, float(BoomIn1 - BoomIn0));
+	}
+	if (Fell(Before.Boom, Now.Boom, 1.0))
+	{
+		Add(ECue::TraverseIn, float(BoomOut1 - BoomOut0));
+	}
+	if (Rose(Before.Hook, Now.Hook, 1.0 - 0.01))
+	{
+		Add(ECue::Grip, 0.0f);
+	}
+	if (Rose(Before.Pin, Now.Pin, 0.0))
+	{
+		Add(ECue::Pickup, float(PinUp1 - PinUp0));
+	}
+	if (Before.Pin > 0.0 && Now.Pin <= 0.0)
+	{
+		Add(ECue::EndStop, 0.0f);
+	}
+	// The coupler: the knuckle opening and shutting, the fold coming to its stop.
+	if (Rose(Before.Knuckle, Now.Knuckle, 0.0))
+	{
+		Add(ECue::Release, float(KnuckleOpen1 - KnuckleOpen0));
+	}
+	if (Before.Knuckle > 0.0 && Now.Knuckle <= 0.0)
+	{
+		Add(ECue::Grip, 0.0f);
+	}
+	if (Rose(Before.Droop, Now.Droop, CouplerDroopDeg - 0.5))
+	{
+		Add(ECue::EndStop, 0.0f);
+	}
+	if (Rose(Before.Covers, Now.Covers, 0.0))
+	{
+		Add(ECue::HatchClose, 0.0f);
+	}
+	if (Fell(Before.Covers, Now.Covers, 1.0))
+	{
+		Add(ECue::HatchOpen, 0.0f);
+	}
+	// The lift: each run down and up (the stop at the clear depth splits both), the bottom, and home.
+	if (Rose(Before.Depth, Now.Depth, 0.0))
+	{
+		Add(ECue::TraverseOut, float(Clear1 - Clear0));
+	}
+	if (Rose(Before.Depth, Now.Depth, UnderClearDepth + 0.5))
+	{
+		Add(ECue::TraverseOut, float(Down1 - Down0));
+	}
+	if (Fell(Before.Depth, Now.Depth, UnderDepth))
+	{
+		Add(ECue::TraverseIn, float(Up1 - Up0));
+	}
+	if (Fell(Before.Depth, Now.Depth, UnderClearDepth - 0.5))
+	{
+		Add(ECue::TraverseIn, float(Home1 - Home0));
+	}
+	if (Rose(Before.Depth, Now.Depth, UnderDepth - 0.5))
+	{
+		Add(ECue::SetDown, 0.0f);
+	}
+	if (Before.Depth > 0.0 && Now.Depth <= 0.0)
+	{
+		Add(ECue::SetDown, 0.0f);
+	}
+}
+
 void UOSCargoSlideComponent::ApplyUnderPose(const FUnderPose& NewPose)
 {
 	UnderPose = NewPose;
@@ -373,6 +488,7 @@ void UOSCargoSlideComponent::ApplyUnderPose(const FUnderPose& NewPose)
 			Parts.Add(LoaderFitBeam(Beam, FVector(X - PistonHalf, Y - PistonHalf, PitFloorZ + 10.0), FVector(X + PistonHalf, Y + PistonHalf, DeckZ0 - D)));
 		}
 	}
+	AddUnderPullers(Beam, Parts);
 	SetInstances(UnderParts, Parts);
 	// The covers: modelled shut (the last plank of each side at the middle), drawn back toward their drums by what hasn't
 	// run out yet; a plank still on its drum is rolled up and not shown (moved under the deck, out of sight).
@@ -401,11 +517,15 @@ void UOSCargoSlideComponent::ApplyUnderPose(const FUnderPose& NewPose)
 void UOSCargoSlideComponent::PlaceUnderCar()
 {
 	USkeletalMeshComponent* Car = HiddenCar.Get();
-	if (!Car || UnderCar.Num() < 5 || !GetOwner())
+	if (!Car || UnderCar.Num() < 11 || !GetOwner())
 	{
 		return;
 	}
 	const bool bCopy = !UnderPose.IsHome();
+	if (!bCopy)
+	{
+		MeasureCouplers();   // as they last showed on the car itself
+	}
 	LoaderSetHidden(Car, bCopy || bCarHiddenBefore);
 	DevStats.bCarCopy |= bCopy;
 	const FTransform At = Car->GetComponentTransform() * FTransform(-GetOwner()->GetActorUpVector() * UnderPose.Depth);
@@ -414,30 +534,114 @@ void UOSCargoSlideComponent::PlaceUnderCar()
 	UnderCar[2]->SetWorldTransform(FTransform(FVector(0.0, 0.0, LoaderStakeFootZ)) * At);
 	for (int32 Index = 3; Index < 5; ++Index)
 	{
-		// Each coupler pulls back along the car, knocks aside (about Z) and drops (about Y, its head going down at either end).
+		// Each coupler pulls back along the car and folds down (about Y, its head going down at either end).
 		const double Side = Index == 3 ? 1.0 : -1.0;
-		const FQuat Turn = FQuat(FVector::YAxisVector, Side * FMath::DegreesToRadians(UnderPose.Droop))
-			* FQuat(FVector::ZAxisVector, Side * FMath::DegreesToRadians(UnderPose.Swing));
-		UnderCar[Index]->SetWorldTransform(FTransform(Turn, FVector(Side * (CouplerPivotX - CouplerRetract * UnderPose.Retract), 0.0, CouplerPivotZ)) * At);
-		// Its cap: a copy of the coupler mirrored along the car (X scale negative) and squashed to 3 cm, over the head's
-		// back end, the cut at car X +-738 (the coupler's bounds from its pivot: X -9..64 front / -64..9 back, Y +-37,
-		// Z -23..24; Loader_CarCouplerFront/Back in the mesh report). Mirrored, the head's closed front face turns to
-		// the cut, so it closes the hole seen from the open side (the cut copy itself has no face there). Its outline in
-		// Y and Z is the whole coupler's, so it covers the cut face. Hidden in the car's end while level.
-		if (UnderCar.IsValidIndex(Index + 2) && UnderCar[Index + 2]->GetStaticMesh())
+		const FTransform Coupler = CouplerFrame(Side) * At;
+		UnderCar[Index]->SetWorldTransform(Coupler);
+		UnderCar[Index + 6]->SetWorldTransform(CouplerSlackNow(Side) * At);   // its drawbar
+		// Its knuckle turns on its pin, about the coupler's own up (the back coupler is the front one turned about Z, so
+		// the same angle opens both).
+		UnderCar[Index + 4]->SetWorldTransform(FTransform(FQuat(FVector::ZAxisVector, FMath::DegreesToRadians(KnuckleOpenDeg * UnderPose.Knuckle)),
+			FVector(Side * KnucklePinX, Side * KnucklePinY, 0.0)) * Coupler);
+		// Its cap: a copy of the coupler mirrored along the car (X scale negative) and squashed to a 3 cm slab, over the
+		// head's back end (the cut, car X +-740.8). Mirrored, the head's closed front face turns to the cut, so it closes
+		// the hole seen from the open side with the coupler's own look. Scaled across to the drawbar's end (BarWidth x
+		// BarHeight), centred on it: the whole head's outline stood out around the bar like a collar (dev102).
+		if (UnderCar[Index + 2]->GetStaticMesh())
 		{
 			constexpr double Squash = 0.04;
 			const FBox Bounds = UnderCar[Index + 2]->GetStaticMesh()->GetBoundingBox();
+			const FVector Size = Bounds.GetSize().ComponentMax(FVector(1.0));
+			const FVector Middle = Bounds.GetCenter();
 			const double CutX = Side > 0.0 ? Bounds.Min.X : Bounds.Max.X;
+			const double ScaleY = BarWidth / Size.Y, ScaleZ = BarHeight / Size.Z;
 			// Centred 1.5 cm outside the cut (toward the car's end), where dev101's plate sat.
-			const double Centre = CutX - Side * 1.5;
-			const FTransform Cap(FQuat::Identity, FVector(Centre + Squash * 0.5 * (Bounds.Min.X + Bounds.Max.X), 0.0, 0.0), FVector(-Squash, 1.0, 1.0));
-			UnderCar[Index + 2]->SetWorldTransform(Cap * UnderCar[Index]->GetComponentTransform());
+			const FVector Centre(CutX - Side * 1.5, Side * BarCentreY, BarCentreZ);
+			const FTransform Cap(FQuat::Identity, Centre - FVector(-Squash * Middle.X, ScaleY * Middle.Y, ScaleZ * Middle.Z), FVector(-Squash, ScaleY, ScaleZ));
+			UnderCar[Index + 2]->SetWorldTransform(Cap * Coupler);
 		}
 	}
 	for (UStaticMeshComponent* Part : UnderCar)
 	{
 		LoaderSetHidden(Part, !bCopy);
+	}
+}
+
+FTransform UOSCargoSlideComponent::CouplerFrame(double Side) const
+{
+	// In the car's frame: pulled back along the car, folded down about Y (its head going down at either end).
+	return FTransform(FQuat(FVector::YAxisVector, Side * FMath::DegreesToRadians(UnderPose.Droop)),
+		FVector(Side * (CouplerPivotX - CouplerRetract * UnderPose.Retract), 0.0, CouplerPivotZ)) * CouplerSlackNow(Side);
+}
+
+FTransform UOSCargoSlideComponent::CouplerSlackNow(double Side) const
+{
+	// Where the car's animation holds it while it's coupled; gone by the time it has pulled back, so it folds from the same
+	// place on every car.
+	FTransform Slack;
+	Slack.Blend(CouplerSlack[Side > 0.0 ? 0 : 1], FTransform::Identity, FMath::Clamp(UnderPose.Retract, 0.0, 1.0));
+	return Slack;
+}
+
+void UOSCargoSlideComponent::AddUnderPullers(const UStaticMesh* Beam, TArray<FTransform>& Parts) const
+{
+	const USkeletalMeshComponent* Car = HiddenCar.Get();
+	const USceneComponent* Root = GetOwner() ? GetOwner()->GetRootComponent() : nullptr;
+	if (!Root)
+	{
+		return;
+	}
+	const FTransform ToBase = Root->GetComponentTransform().Inverse();
+	// The lock pins, on the car's copy (base frame here: the parts are the base's): only while the copy shows. Where each
+	// pin's eye is, the puller at that end of the pit reaches with its hook.
+	double PinTopZ[2] = { BoomZ - 40.0, BoomZ - 40.0 };   // by base end (-X, +X); used only if there's no car
+	double PinX[2] = { UnderCarX - PostX, UnderCarX + PostX };   // and where it stands along the track while coupled
+	const bool bCopy = Car && !UnderPose.IsHome() && UnderCar.Num() >= 11;
+	for (const double Side : { -1.0, 1.0 })
+	{
+		if (!Car)
+		{
+			break;
+		}
+		// As PlaceUnderCar places the coupler: the car's transform, then down by the lift's depth.
+		const FTransform Coupler = CouplerFrame(Side) * (Car->GetComponentTransform() * FTransform(-GetOwner()->GetActorUpVector() * UnderPose.Depth));
+		const FVector Top(Side * LockPinX, 0.0, LockPinTopZ + LockPinRaise * UnderPose.Pin);
+		const FTransform Pin = FTransform(FQuat::Identity, Top) * Coupler * ToBase;
+		const FVector At = Pin.GetLocation();
+		const int32 End = At.X > UnderCarX ? 1 : 0;
+		PinTopZ[End] = At.Z;
+		PinX[End] = (FTransform(FVector(Side * (CouplerPivotX + LockPinX), 0.0, CouplerPivotZ)) * CouplerSlack[Side > 0.0 ? 0 : 1]
+			* Car->GetComponentTransform() * ToBase).GetLocation().X;
+		if (bCopy)
+		{
+			// The rod and its eye, in the coupler's frame (they tilt with it when it folds: the pin is in the head).
+			const FTransform Frame = Pin;
+			Parts.Add(LoaderFitBeam(Beam, FVector(-LockPinHalf, -LockPinHalf, -LockPinLength), FVector(LockPinHalf, LockPinHalf, 0.0)) * FTransform(Frame.GetRotation(), At));
+			Parts.Add(LoaderFitBeam(Beam, FVector(-LockEyeHalfX, -LockEyeHalfY, -LockEyeDrop), FVector(LockEyeHalfX, LockEyeHalfY, 0.0)) * FTransform(Frame.GetRotation(), At));
+		}
+	}
+	const double PivotZ = FMath::Lerp(PostSunkZ, BoomZ, FMath::Clamp(UnderPose.Post, 0.0, 1.0));
+	for (const double E : { -1.0, 1.0 })
+	{
+		const double X = UnderCarX + E * PostX, Y = E * PostY;
+		// The mast, from the pit's floor (it slides in the end wall's face) up past the boom.
+		Parts.Add(LoaderFitBeam(Beam, FVector(X - PostHalfX, Y - PostHalfY, PitFloorZ), FVector(X + PostHalfX, Y + PostHalfY, PivotZ + BoomHalf * 2.0)));
+		// The boom: from the mast's top toward the middle line (Y 0), tipped up by what's left of its swing.
+		const double Up = (1.0 - FMath::Clamp(UnderPose.Boom, 0.0, 1.0)) * UE_DOUBLE_HALF_PI;
+		const FVector Dir(0.0, -E * FMath::Cos(Up), FMath::Sin(Up));
+		// Over the pin, which a coupler's slack moves a few cm along the track, but still on the mast's side.
+		const FVector Pivot(FMath::Clamp(PinX[E > 0.0 ? 1 : 0], X - PostHalfX - 2.0, X + PostHalfX + 2.0), Y, PivotZ);
+		const FQuat Tip = FQuat::FindBetweenNormals(FVector::YAxisVector, Dir);
+		Parts.Add(LoaderFitBeam(Beam, FVector(-BoomHalf, 0.0, -BoomHalf), FVector(BoomHalf, PostY, BoomHalf)) * FTransform(Tip, Pivot));
+		// The line and hook from the boom's tip: lowered onto the pin's eye, riding up with the pin, raised back.
+		const FVector End = Pivot + Dir * PostY;
+		const double Rest = End.Z - BoomHalf - HookClawHeight;
+		const double Bottom = Rest + FMath::Clamp(UnderPose.Hook, 0.0, 1.0) * (PinTopZ[E > 0.0 ? 1 : 0] - Rest);
+		if (End.Z - BoomHalf - Bottom > 0.5)
+		{
+			Parts.Add(LoaderFitBeam(Beam, FVector(End.X - HookHalf, End.Y - HookHalf, Bottom), FVector(End.X + HookHalf, End.Y + HookHalf, End.Z - BoomHalf)));
+		}
+		Parts.Add(LoaderFitBeam(Beam, FVector(End.X - HookClawHalfX, End.Y - HookHalf, Bottom - HookClawHeight), FVector(End.X + HookClawHalfX, End.Y + HookHalf, Bottom)));
 	}
 }
 
@@ -511,25 +715,49 @@ void UOSCargoSlideComponent::SetUnderTrackDepth(double Depth)
 
 void UOSCargoSlideComponent::StepUnderRetreat(double DeltaSeconds)
 {
-	// Cut short: the covers roll up, the lift comes up, the couplers come out. Each from wherever it was.
+	// Cut short: the covers roll up, the lift comes up to the clear depth, the coupler folds up, pushes in and its knuckle
+	// shuts, the lift comes home, the pin drops and the puller parks and sinks. Each from wherever it was, in that order, so
+	// the coupler never swings through the neighbour's head.
 	FUnderPose Next = UnderPose;
 	Next.bLoaded = false;
+	const double ClearAt = (Next.Droop > 0.0 || Next.Retract > 0.0 || Next.Knuckle > 0.0) ? UnderClearDepth : 0.0;
 	if (Next.Covers > 0.0)
 	{
 		Next.Covers = FMath::Max(0.0, Next.Covers - DeltaSeconds / 0.6);
 	}
-	else if (Next.Depth > 0.0)
+	else if (Next.Depth > ClearAt)
 	{
-		Next.Depth = FMath::Max(0.0, Next.Depth - DeltaSeconds * 300.0);
+		Next.Depth = FMath::Max(ClearAt, Next.Depth - DeltaSeconds * 300.0);
 	}
 	else if (Next.Droop > 0.0)
 	{
-		Next.Droop = FMath::Max(0.0, Next.Droop - DeltaSeconds * 160.0);   // raised first, then pushed in
+		Next.Droop = FMath::Max(0.0, Next.Droop - DeltaSeconds * 160.0);
+	}
+	else if (Next.Retract > 0.0)
+	{
+		Next.Retract = FMath::Max(0.0, Next.Retract - DeltaSeconds / 0.3);
+	}
+	else if (Next.Knuckle > 0.0)
+	{
+		Next.Knuckle = FMath::Max(0.0, Next.Knuckle - DeltaSeconds / 0.45);
+	}
+	else if (Next.Depth > 0.0)
+	{
+		Next.Depth = FMath::Max(0.0, Next.Depth - DeltaSeconds * 60.0);
+	}
+	else if (Next.Pin > 0.0)
+	{
+		Next.Pin = FMath::Max(0.0, Next.Pin - DeltaSeconds / 0.15);
+	}
+	else if (Next.Hook > 0.0 || Next.Boom > 0.0)
+	{
+		Next.Hook = FMath::Max(0.0, Next.Hook - DeltaSeconds / 0.3);
+		Next.Boom = FMath::Max(0.0, Next.Boom - DeltaSeconds / 0.6);
 	}
 	else
 	{
-		Next.Retract = FMath::Max(0.0, Next.Retract - DeltaSeconds / 0.3);
-		Next.Swing = FMath::Max(0.0, Next.Swing - DeltaSeconds * 60.0);
+		// Last, so the boom is upright before it goes down into the end wall.
+		Next.Post = FMath::Max(0.0, Next.Post - DeltaSeconds / 0.6);
 	}
 	ApplyUnderPose(Next);
 	if (Next.IsHome())

@@ -2,6 +2,7 @@
 
 #include "OpenStationsLog.h"
 #include "OSCargoSlideShared.h"
+#include "OSLoaderSounds.h"
 #include "OSRuntimeSlice.h"
 
 #include "Buildables/FGBuildableTrainPlatform.h"
@@ -12,6 +13,7 @@
 #include "Engine/SkeletalMesh.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
+#include "Misc/ScopeExit.h"
 #if OPENSTATIONS_DEV_COMMANDS
 #include "Animation/AnimInstance.h"
 #include "Misc/CommandLine.h"
@@ -20,6 +22,8 @@
 #include "FGFreightWagon.h"
 #include "FGGameState.h"
 #include "GameFramework/PlayerController.h"
+#include "GameFramework/GameStateBase.h"
+#include "UObject/UnrealType.h"
 
 TFunction<void(UOSCargoSlideComponent*, bool)> UOSCargoSlideComponent::DevOnSlideStart;
 
@@ -52,6 +56,16 @@ namespace
 	constexpr double LoaderClawZ = 794.0;
 	constexpr double LoaderClawGap = 30.0;   // pivot to container side; the claw mesh reaches 28 in and 26 out
 	const FVector LoaderClawScale(1.1, 1.0, 1.3);
+	/** The tank's claws hook under its strap lugs (SM_Freight_Fuel, its mesh frame, measured at the claws' X 437..505): a
+	 * lug sticks out from the strap (|Y| 243) to |Y| 251.5, underside Z 549 (550-555 further out), top Z 586. The claw
+	 * (Loader_Claw, unscaled from its pivot) has its lip's top 140.8 down, reaching 28.4 in (|Y| 14.6..28.4), and the
+	 * block above the throat ends 108.5 down. So: the pivot at |Y| 274 puts the lip under the lug's outer 6 cm (and
+	 * clear of the far-side stakes, |Y| up to 246), and a longer claw (TankClawScaleZ) brings the lip 2 cm under it,
+	 * the block ~18 cm over the lug's top. The arms stay at LoaderClawZ: lower, they would hit the tank's top (Z 775). */
+	constexpr double LoaderTankClawY = 274.0;
+	constexpr double LoaderTankLugUnderZ = 549.0;
+	constexpr double LoaderTankLipGap = 2.0;
+	constexpr double LoaderClawLipDepth = 140.8;
 	/** The most the arms move sideways for a car that stopped off the middle (room to the doorway's ends: 141 for freight). */
 	constexpr double LoaderMaxCarOffset = 140.0;
 	/** How far the container is pulled before the traverse: clear of the far-side stakes (their inner faces at 202, the
@@ -60,11 +74,21 @@ namespace
 	/** The shutter: slats hanging in front of the doorway (Z 303..876), raised behind the housing above it. */
 	constexpr int32 LoaderSlats = 8;
 	constexpr double LoaderSlatHeight = 72.0;
-	const FVector LoaderSlatScale(1.0, 1.45, 1.0);   // the mesh is one 50 cm plank; 72.5, to overlap a little
+	/** The mesh is one 50 cm plank, X -724..725: 72.5 high to overlap a little, and X +-739 to lap the guides beside the
+	 * doorway (cut at X +-726; the bare plank left a sliver open at each side). */
+	const FVector LoaderSlatScale(1.02, 1.45, 1.0);
 	constexpr double LoaderSlatFirstZ = 302.0;
 	constexpr double LoaderSlatTopZ = 877.0;
 	constexpr double LoaderSlatY = 391.0;    // their back; the stowed claws come to 392
+	/** The door guides: a post at each side of the doorway, from the shutter's back to the box's front face, which stands
+	 * back from it (measured at the doorway's edges: freight base Y 406..445, fluid 405..538, its lower part curving in).
+	 * Without them one could look in past the shutter's ends. */
+	constexpr double LoaderGuideX0 = 728.0, LoaderGuideX1 = 764.0, LoaderGuideY0 = 392.0;
+	constexpr double LoaderGuideBackFreight = 448.0, LoaderGuideBackFluid = 545.0;
+	constexpr double LoaderGuidePlateX0 = 762.0, LoaderGuidePlateX1 = 772.0;   // fluid: a flat plate over the post's outer side
 	const FName LoaderCarMeshName(TEXT("SK_Freight_Wagon"));
+	/** A coupler further than this from its resting place (cm) is no slack: MeasureCouplers. Measured: up to 7.8. */
+	constexpr double CouplerMaxSlack = 30.0;
 
 	FTransform LoaderSlatTransform(int32 Index, double Open)
 	{
@@ -259,6 +283,76 @@ void UOSCargoSlideComponent::AddTo(AFGBuildableTrainPlatformCargo* Base, EOSCarg
 	Slide->RegisterComponent();
 }
 
+#if OPENSTATIONS_DEV_COMMANDS
+TArray<FString> UOSCargoSlideComponent::DevPartsIn(const FBox& Lane) const
+{
+	TArray<FString> Out;
+	const USceneComponent* Root = GetOwner() ? GetOwner()->GetRootComponent() : nullptr;
+	const auto Check = [&Out, &Lane](const UStaticMesh* Mesh, const FTransform& InBase, const UPrimitiveComponent* Part, int32 Index)
+	{
+		const FBox Bounds = Mesh->GetBoundingBox().TransformBy(InBase);
+		if (Bounds.Intersect(Lane))
+		{
+			Out.Add(FString::Printf(TEXT("%s[%d] (%s) X %.0f..%.0f Y %.0f..%.0f Z %.0f..%.0f"), *Part->GetName(), Index, *Mesh->GetName(),
+				Bounds.Min.X, Bounds.Max.X, Bounds.Min.Y, Bounds.Max.Y, Bounds.Min.Z, Bounds.Max.Z));
+		}
+	};
+	for (const UPrimitiveComponent* Part : LoaderParts)
+	{
+		const UStaticMeshComponent* AsMesh = Cast<UStaticMeshComponent>(Part);
+		const UStaticMesh* Mesh = AsMesh ? AsMesh->GetStaticMesh() : nullptr;
+		if (!Root || !Mesh || !Part->GetVisibleFlag() || Part->bHiddenInGame)
+		{
+			continue;
+		}
+		const FTransform InBase = Part->GetComponentTransform().GetRelativeTransform(Root->GetComponentTransform());
+		const UInstancedStaticMeshComponent* Instances = Cast<UInstancedStaticMeshComponent>(Part);
+		for (int32 Index = 0; Index < (Instances ? Instances->GetInstanceCount() : 1); ++Index)
+		{
+			FTransform Instance = FTransform::Identity;
+			if (Instances)
+			{
+				Instances->GetInstanceTransform(Index, Instance, false);
+			}
+			Check(Mesh, Instance * InBase, Part, Index);
+		}
+	}
+	return Out;
+}
+
+int32 UOSCargoSlideComponent::DevRaisedMastPartsIn(const FBox& Lane)
+{
+	if (Kind != EOSCargoLoaderKind::Under || !HasLoader() || IsCycling() || !UnderPose.IsHome())
+	{
+		return -1;
+	}
+	FUnderPose Raised;
+	Raised.Post = 1.0;
+	ApplyUnderPose(Raised);
+	const int32 Found = DevPartsIn(Lane).Num();
+	ApplyUnderPose(FUnderPose());
+	return Found;
+}
+
+int32 UOSCargoSlideComponent::DevPaintMismatches(TArray<float>& OutPaint, int32& OutParts) const
+{
+	OutPaint.Reset();
+	OutParts = LoaderParts.Num();
+	const UStaticMeshComponent* Station = StationBox.Get();
+	if (!HasLoader() || !Station)
+	{
+		return -1;
+	}
+	OutPaint = Station->GetCustomPrimitiveData().Data;
+	int32 Wrong = 0;
+	for (const UPrimitiveComponent* Part : LoaderParts)
+	{
+		Wrong += !Part || Part->GetCustomPrimitiveData().Data != OutPaint ? 1 : 0;
+	}
+	return Wrong;
+}
+#endif
+
 FString UOSCargoSlideComponent::DevVisualState() const
 {
 	auto Drawn = [](const UPrimitiveComponent* Part) { return Part && Part->GetVisibleFlag() && !Part->bHiddenInGame ? 1 : 0; };
@@ -290,7 +384,7 @@ void UOSCargoSlideComponent::TickComponent(float DeltaTime, ELevelTick TickType,
 	{
 		if (bCycling && !bHandover)
 		{
-			if (!bOutDecided || Elapsed < Duration - EndSlack())
+			if (!bOutDecided || DecisionClock < Duration - EndSlack())
 			{
 				bOutDecided = false;   // it didn't get to what was decided: nothing to compare at the end
 				++DevStats.CutShort;
@@ -327,8 +421,9 @@ void UOSCargoSlideComponent::TickComponent(float DeltaTime, ELevelTick TickType,
 		{
 			StepRetreat(DeltaTime);
 		}
-		else
+		else if (const AFGBuildable* Building = Cast<AFGBuildable>(GetOwner()); HasLoader() || !Building || !Building->IsPlayingBuildEffect())
 		{
+			// Not while a new base's build animation runs: the finished loader stood in the half-built base.
 			EnsureLoader();
 			CopyPaint();
 		}
@@ -344,7 +439,7 @@ void UOSCargoSlideComponent::TickComponent(float DeltaTime, ELevelTick TickType,
 		StartCycle(Wagon, static_cast<uint8>(Status));
 		bStarted = true;
 	}
-	else if (Elapsed >= Duration + FMath::Min(MaxSlideSeconds, Duration / 4.0))
+	else if (DecisionClock >= Duration + FMath::Min(MaxSlideSeconds, Duration / 4.0))
 	{
 		// Still the same status well past one cycle: the platform runs another one.
 		StopCycle(TEXT("another cycle"));
@@ -372,9 +467,17 @@ void UOSCargoSlideComponent::TickComponent(float DeltaTime, ELevelTick TickType,
 	// The transfer pauses without power (vanilla keeps the remaining time); so does the slide. A cycle that just
 	// started counts from now (DeltaTime still holds the idle interval before it).
 	const AFGGameState* GameState = GetWorld() ? GetWorld()->GetGameState<AFGGameState>() : nullptr;
-	if (!bStarted && (Base->HasPower() || (GameState && GameState->GetCheatNoPower())))
+	const bool bRunning = !bStarted && (Base->HasPower() || (GameState && GameState->GetCheatNoPower()));
+	if (bRunning)
 	{
 		Elapsed += DeltaTime;
+	}
+	// Read every tick (so the server time read stays current), counted only while the cycle runs.
+	const double ClockBefore = DecisionClock;
+	AdvanceDecisionClock(DeltaTime);
+	if (!bRunning)
+	{
+		DecisionClock = ClockBefore;
 	}
 
 	if (bSlideIn && Elapsed < SlideTime)
@@ -420,6 +523,39 @@ void UOSCargoSlideComponent::TickComponent(float DeltaTime, ELevelTick TickType,
 	}
 }
 
+void UOSCargoSlideComponent::AdvanceDecisionClock(float DeltaTime)
+{
+	const AActor* Owner = GetOwner();
+	const UWorld* World = GetWorld();
+	const AGameStateBase* GameState = World ? World->GetGameState() : nullptr;
+	static const FDoubleProperty* ServerTimeProperty = FindFProperty<FDoubleProperty>(AGameStateBase::StaticClass(), TEXT("ReplicatedWorldTimeSecondsDouble"));
+	if (!Owner || Owner->HasAuthority() || !World || !GameState || !ServerTimeProperty)
+	{
+		DecisionClock += DeltaTime;
+		return;
+	}
+	const double ServerTime = *ServerTimeProperty->ContainerPtrToValuePtr<double>(GameState);
+	const double Now = World->GetTimeSeconds();
+	if (LastServerTime < 0.0 || ServerTime < LastServerTime)
+	{
+		// First read, or the server's clock went back (a new session): count from here.
+		LastServerTime = ServerTime;
+		LastServerTimeMoved = Now;
+		return;
+	}
+	if (ServerTime > LastServerTime)
+	{
+		DecisionClock += ServerTime - LastServerTime;
+		LastServerTime = ServerTime;
+		LastServerTimeMoved = Now;
+	}
+	else if (Now - LastServerTimeMoved > 1.0)
+	{
+		// No server time for a second (it isn't being sent): our own clock, as before.
+		DecisionClock += DeltaTime;
+	}
+}
+
 void UOSCargoSlideComponent::StartCycle(AFGFreightWagon* Wagon, uint8 Status)
 {
 	const AFGBuildableTrainPlatformCargo* Base = Cast<AFGBuildableTrainPlatformCargo>(GetOwner());
@@ -444,6 +580,9 @@ void UOSCargoSlideComponent::StartCycle(AFGFreightWagon* Wagon, uint8 Status)
 	CycleWagon = Wagon;
 	CycleStatus = Status;
 	Elapsed = 0.0;
+	DecisionClock = 0.0;
+	LastServerTime = -1.0;
+	AdvanceDecisionClock(0.0f);   // takes the server time at the start
 	HandoverElapsed = 0.0;
 	bRetreat = false;
 	EnsureLoader();
@@ -465,6 +604,8 @@ void UOSCargoSlideComponent::StartCycle(AFGFreightWagon* Wagon, uint8 Status)
 		bCarOffsetClampLogged = false;
 		bCargoHiddenBefore = Cargo->bHiddenInGame;
 	}
+	// The first step of the cycle only sets where the loader is: no sounds for a jump into it.
+	bCuesPrimed = false;
 	// The car arrived with a container unless this is a full load (vanilla: a whole container goes onto an empty car).
 	const bool bLoadMode = Base->GetIsInLoadMode();
 	bSlideIn = (bLoadMode ? !Base->IsFullLoad() : ReadBool(Base, TEXT("mCanUnloadAny"), true)) && PrepareBox(false);
@@ -559,6 +700,16 @@ bool UOSCargoSlideComponent::PrepareBox(bool bNew)
 	const FVector CargoExtent = Mesh->GetBounds().BoxExtent * Cargo->GetComponentScale().GetAbs();
 	CargoHalfWidth = FMath::Abs(Across | Cargo->GetForwardVector()) * CargoExtent.X + FMath::Abs(Across | Cargo->GetRightVector()) * CargoExtent.Y
 		+ FMath::Abs(Across | Cargo->GetUpVector()) * CargoExtent.Z;
+	if (Station->GetFName() == StationTankName)   // not bTankLoader: the loader may be built after this
+	{
+		// From the car's own tank, not an assumed car height: its lugs' underside in the base frame.
+		const double LugUnderZ = GetOwner()->GetActorTransform().InverseTransformPosition(Cargo->GetComponentTransform().TransformPosition(
+			FVector(LoaderArmXTank, LoaderTankClawY, LoaderTankLugUnderZ))).Z;
+		TankClawScaleZ = FMath::Clamp((LoaderClawZ - (LugUnderZ - LoaderTankLipGap)) / LoaderClawLipDepth, LoaderClawScale.Z, 2.2);
+#if OPENSTATIONS_DEV_COMMANDS
+		UE_LOG(LogOpenStations, Log, TEXT("[Dev] LOADER %s: tank lugs' underside at base Z %.1f, claw height scale %.3f"), *GetNameSafe(GetOwner()), LugUnderZ, TankClawScaleZ);
+#endif
+	}
 	// Fit inside the base's box (the bare slide): the moving box's half sizes along the base box's axes, against that box's.
 	const FTransform CargoFrame = Cargo->GetComponentTransform();
 	const FTransform StationFrame = Station->GetComponentTransform();
@@ -753,6 +904,7 @@ void UOSCargoSlideComponent::EnsureLoader()
 	}
 	const bool bTank = Station->GetFName() == StationTankName;
 	ArmX = bTank ? LoaderArmXTank : LoaderArmXFreight;
+	bTankLoader = bTank;
 	UStaticMesh* BoxMesh = GetLoaderMesh(bTank ? ELoaderMesh::FluidBox : ELoaderMesh::FreightBox);
 	UStaticMesh* Slat = GetLoaderMesh(ELoaderMesh::Slat);
 	UStaticMesh* Lid = GetLoaderMesh(ELoaderMesh::Lid);
@@ -782,6 +934,19 @@ void UOSCargoSlideComponent::EnsureLoader()
 	}
 	LoaderParts.Add(Slats);
 	AddPart(Beam, LoaderFitBeam(Beam, FVector(-765.0, 343.0, 874.0), FVector(765.0, 425.0, 952.0)), false);   // the housing
+	for (const double Side : { -1.0, 1.0 })
+	{
+		const double A = Side * LoaderGuideX0, B = Side * LoaderGuideX1;
+		AddPart(Beam, LoaderFitBeam(Beam, FVector(FMath::Min(A, B), LoaderGuideY0, LoaderSlatFirstZ),
+			FVector(FMath::Max(A, B), bTank ? LoaderGuideBackFluid : LoaderGuideBackFreight, LoaderSlatTopZ)), false);
+		if (bTank)
+		{
+			// The tank box's own frame (|X| up to 762.1) showed through the groove in the post's outer side (dev167).
+			const double C = Side * LoaderGuidePlateX0, D = Side * LoaderGuidePlateX1;
+			AddPart(Beam, LoaderFitBeam(Beam, FVector(FMath::Min(C, D), LoaderGuideY0, LoaderSlatFirstZ),
+				FVector(FMath::Max(C, D), LoaderGuideBackFluid, LoaderSlatTopZ)), false);
+		}
+	}
 	// The room behind the doorway, all from the ribbed lid: roof, floor, back (behind the deck's own wall) and ends. Shown
 	// with the shutter down too: beside it, one can look in (and through the box's one-sided walls).
 	const auto Facing = [](const FVector& Top, const FVector& Length) { return FRotationMatrix::MakeFromZX(Top, Length).ToQuat(); };
@@ -831,6 +996,10 @@ void UOSCargoSlideComponent::CopyPaint()
 
 void UOSCargoSlideComponent::Step(double Seconds, bool bOut)
 {
+	const FLoaderPose Before = Pose;
+	const FOverPose OverBefore = OverPose;
+	const FUnderPose UnderBefore = UnderPose;
+	ON_SCOPE_EXIT { PlayCues(Before, OverBefore, UnderBefore); };
 	if (Kind == EOSCargoLoaderKind::Over && HasLoader())
 	{
 		AnimateOver(Seconds, bOut);
@@ -843,6 +1012,110 @@ void UOSCargoSlideComponent::Step(double Seconds, bool bOut)
 	}
 	const double Fraction = SlideTime > 0.0 ? Seconds / SlideTime : 1.0;
 	Animate(bOut ? 1.0 - Fraction : Fraction);
+}
+
+void UOSCargoSlideComponent::PlayCues(const FLoaderPose& Before, const FOverPose& OverBefore, const FUnderPose& UnderBefore)
+{
+	const AActor* Owner = GetOwner();
+	const UWorld* World = GetWorld();
+	if (!HasLoader() || !Owner || !World || World->IsNetMode(NM_DedicatedServer))
+	{
+		return;
+	}
+	if (!bCuesPrimed)
+	{
+		bCuesPrimed = true;
+		return;
+	}
+	TArray<FCue> Cues;
+	if (Kind == EOSCargoLoaderKind::Over)
+	{
+		AddOverCues(OverBefore, Cues);
+	}
+	else if (Kind == EOSCargoLoaderKind::Under)
+	{
+		AddUnderCues(UnderBefore, Cues);
+	}
+	else
+	{
+		AddSideCues(Before, Cues);
+	}
+	// More than a few at once is a jump (a long frame, a retreat's reset), not motion anyone saw: nothing.
+	if (Cues.Num() == 0 || Cues.Num() > 3)
+	{
+		return;
+	}
+	// Where the loader works: between the car and the base's box (side), over the track (over), in the pit (under).
+	const FVector Local = Kind == EOSCargoLoaderKind::Over ? FVector(0.0, 0.0, 800.0) : Kind == EOSCargoLoaderKind::Under ? FVector(0.0, 0.0, -300.0)
+		: FVector(CarOffsetX, 350.0, 450.0);
+	const FVector Where = Owner->GetActorTransform().TransformPosition(Local);
+	for (const FCue& Cue : Cues)
+	{
+		const OpenStations::LoaderSounds::ECue Which = static_cast<OpenStations::LoaderSounds::ECue>(Cue.Key);
+		const bool bPosted = OpenStations::LoaderSounds::Play(this, Which, Where, Cue.Value);
+#if OPENSTATIONS_DEV_COMMANDS
+		static int32 CueLines = 0;
+		if (CueLines < 600)
+		{
+			++CueLines;
+			UE_LOG(LogOpenStations, Log, TEXT("[OSSound] CUE %s %s: posted %d, stop after %.2f s, at %.2f s"), *Owner->GetName(), OpenStations::LoaderSounds::CueName(Which),
+				bPosted ? 1 : 0, Cue.Value, World->GetTimeSeconds());
+		}
+#endif
+	}
+}
+
+void UOSCargoSlideComponent::AddSideCues(const FLoaderPose& Before, TArray<FCue>& Out) const
+{
+	using OpenStations::LoaderSounds::ECue;
+	const auto Add = [&Out](ECue Cue, float Seconds) { Out.Emplace(static_cast<uint8>(Cue), Seconds); };
+	const auto Rose = [](double Old, double New, double Level) { return Old <= Level && New > Level; };
+	const auto Fell = [](double Old, double New, double Level) { return Old >= Level && New < Level; };
+	// PoseAt's seconds to real ones (a shorter cycle runs the loader faster).
+	const float Scale = static_cast<float>(FMath::Max(SlideTime, 0.01) / LoaderSeconds);
+	constexpr double Clear = LoaderClearStakes / LoaderTravel;
+	if (Rose(Before.Open, Pose.Open, 0.0))
+	{
+		Add(ECue::HatchOpen, 1.2f * Scale);
+	}
+	if (Fell(Before.Open, Pose.Open, 1.0))
+	{
+		Add(ECue::HatchClose, 1.1f * Scale);
+	}
+	if (Rose(Before.Grip, Pose.Grip, 0.0))
+	{
+		Add(ECue::Grip, 0.0f);
+	}
+	if (Fell(Before.Grip, Pose.Grip, 1.0))
+	{
+		Add(ECue::Release, 0.0f);
+	}
+	// A retreat (StepRetreat) drops the pull and the lift at once: the container went with the transfer, nothing moved.
+	if (FMath::Abs(Pose.Pull - Before.Pull) > 0.5 || FMath::Abs(Pose.Lift - Before.Lift) > 0.5)
+	{
+		return;
+	}
+	if (Rose(Before.Lift, Pose.Lift, 0.0))
+	{
+		Add(ECue::Pickup, 0.0f);
+	}
+	if (Before.Lift > 0.0 && Pose.Lift <= 0.0)
+	{
+		Add(ECue::SetDown, 0.0f);
+	}
+	// The pull in two stages (clear of the stakes, then across), both ways.
+	if (Rose(Before.Pull, Pose.Pull, 0.0) || Rose(Before.Pull, Pose.Pull, Clear))
+	{
+		Add(ECue::TraverseIn, (Pose.Pull > Clear ? 1.4f : 0.4f) * Scale);
+	}
+	if (Fell(Before.Pull, Pose.Pull, 1.0) || Fell(Before.Pull, Pose.Pull, Clear))
+	{
+		Add(ECue::TraverseOut, (Pose.Pull >= Clear ? 1.4f : 0.4f) * Scale);
+	}
+	if (Before.Pull < 1.0 && Pose.Pull >= 1.0)
+	{
+		Add(ECue::EndStop, 0.0f);
+	}
 }
 
 void UOSCargoSlideComponent::Animate(double Fraction)
@@ -931,6 +1204,8 @@ void UOSCargoSlideComponent::ApplyPose(const FLoaderPose& NewPose)
 			Where.AddToTranslation(FVector(Along, Back * Shares[Index % 3], Up));
 			Arms[Index]->SetRelativeTransform(Where);
 		}
+		const double ClawY = bTankLoader ? LoaderTankClawY : CargoHalfWidth + LoaderClawGap;
+		const FVector ClawScale(LoaderClawScale.X, LoaderClawScale.Y, bTankLoader ? TankClawScaleZ : LoaderClawScale.Z);
 		for (int32 Index = 0; Index < Claws.Num(); ++Index)
 		{
 			// Stowed, a claw lies along the track toward the middle (outward it would reach past the doorway's ends):
@@ -940,7 +1215,7 @@ void UOSCargoSlideComponent::ApplyPose(const FLoaderPose& NewPose)
 			const FQuat Swing(FVector::YAxisVector, SideX * (1.0 - Pose.Grip) * UE_DOUBLE_HALF_PI);
 			const FQuat Turn(FVector::ZAxisVector, SideY > 0.0 ? UE_DOUBLE_PI : 0.0);
 			Claws[Index]->SetRelativeTransform(FTransform(Swing * Turn,
-				FVector(SideX * ArmX + Along, SideY * (CargoHalfWidth + LoaderClawGap) + Back, LoaderClawZ + Up), LoaderClawScale));
+				FVector(SideX * ArmX + Along, SideY * ClawY + Back, LoaderClawZ + Up), ClawScale));
 		}
 	}
 	PlaceCarCopy(Pose.Stakes);
@@ -948,6 +1223,10 @@ void UOSCargoSlideComponent::ApplyPose(const FLoaderPose& NewPose)
 
 void UOSCargoSlideComponent::StepRetreat(double DeltaSeconds)
 {
+	const FLoaderPose Before = Pose;
+	const FOverPose OverBefore = OverPose;
+	const FUnderPose UnderBefore = UnderPose;
+	ON_SCOPE_EXIT { PlayCues(Before, OverBefore, UnderBefore); };
 	if (Kind == EOSCargoLoaderKind::Over)
 	{
 		StepOverRetreat(DeltaSeconds);
@@ -1000,14 +1279,17 @@ void UOSCargoSlideComponent::PrepareCarCopy(AFGFreightWagon* Wagon)
 		HideCarCopy();
 	}
 	// Only the vanilla car: the copy is of its mesh. (A car another mod changed keeps its own look, stakes up; under a lift,
-	// it stays up: AnimateUnder.) The lift's copy has its couplers apart, to draw them in.
+	// it stays up: AnimateUnder.) The lift's copy has its couplers' heads apart, to draw them in.
 	const bool bUnder = Kind == EOSCargoLoaderKind::Under;
-	UStaticMesh* Body = GetLoaderMesh(bUnder ? ELoaderMesh::CarFrame : ELoaderMesh::CarBody);
+	UStaticMesh* Body = GetLoaderMesh(ELoaderMesh::CarFrame);
 	UStaticMesh* Stakes[2] = { GetLoaderMesh(ELoaderMesh::CarStakesRight), GetLoaderMesh(ELoaderMesh::CarStakesLeft) };
-	UStaticMesh* Couplers[2] = { GetLoaderMesh(ELoaderMesh::CarCouplerFront), GetLoaderMesh(ELoaderMesh::CarCouplerBack) };
+	UStaticMesh* Couplers[2] = { GetLoaderMesh(bUnder ? ELoaderMesh::CarCouplerFront : ELoaderMesh::CarWholeCouplerFront),
+		GetLoaderMesh(bUnder ? ELoaderMesh::CarCouplerBack : ELoaderMesh::CarWholeCouplerBack) };
+	UStaticMesh* Drawbars[2] = { GetLoaderMesh(ELoaderMesh::CarDrawbarFront), GetLoaderMesh(ELoaderMesh::CarDrawbarBack) };
+	UStaticMesh* Knuckles[2] = { GetLoaderMesh(ELoaderMesh::CarKnuckleFront), GetLoaderMesh(ELoaderMesh::CarKnuckleBack) };
 	if (!HasLoader() || !Car || HiddenCar.IsValid() || Car->bHiddenInGame || !Car->GetSkeletalMeshAsset()
 		|| Car->GetSkeletalMeshAsset()->GetFName() != LoaderCarMeshName || !Body || !Stakes[0] || !Stakes[1]
-		|| (bUnder && (!Couplers[0] || !Couplers[1])))
+		|| !Couplers[0] || !Couplers[1] || (bUnder && (!Knuckles[0] || !Knuckles[1] || !Drawbars[0] || !Drawbars[1])))
 	{
 		return;
 	}
@@ -1038,15 +1320,22 @@ void UOSCargoSlideComponent::PrepareCarCopy(AFGFreightWagon* Wagon)
 			{
 				UnderCar.Add(Make(Mesh));
 			}
-			// A cap over each coupler's cut face (the slicer leaves cuts open: hanging, the head showed a hollow back, user
-			// on the dev86 film): the coupler itself, mirrored and squashed to a slab (OSCargoSlideUnder.cpp places it), so
+			// A cap over each coupler's cut face (the slicer leaves cuts open: hanging, the head showed a hollow back in the
+			// dev86 film): the coupler itself, mirrored and squashed to a slab (OSCargoSlideUnder.cpp places it), so
 			// it has the coupler's own look. dev101's plate of the vanilla beam in the car's material showed a light, busy
 			// patch of the car's texture.
 			UnderCar.Add(Make(Couplers[0]));
 			UnderCar.Add(Make(Couplers[1]));
+			// Each coupler's knuckle, apart so it can open (7, 8).
+			UnderCar.Add(Make(Knuckles[0]));
+			UnderCar.Add(Make(Knuckles[1]));
+			// The drawbars (9, 10): they slide with the couplers' slack, but stay when a head pulls back.
+			UnderCar.Add(Make(Drawbars[0]));
+			UnderCar.Add(Make(Drawbars[1]));
 		}
 		HiddenCar = Car;
 		bCarHiddenBefore = Car->bHiddenInGame;
+		MeasureCouplers();
 		for (UStaticMeshComponent* Part : UnderCar)
 		{
 			Dress(Part);
@@ -1058,14 +1347,57 @@ void UOSCargoSlideComponent::PrepareCarCopy(AFGFreightWagon* Wagon)
 		CarBody = Make(Body);
 		CarStakes.Add(Make(Stakes[0]));
 		CarStakes.Add(Make(Stakes[1]));
+		CarCouplers.Add(Make(Couplers[0]));
+		CarCouplers.Add(Make(Couplers[1]));
 	}
 	HiddenCar = Car;
 	bCarHiddenBefore = Car->bHiddenInGame;
+	MeasureCouplers();
+	UE_LOG(LogOpenStations, Verbose, TEXT("%s: couplers %.2f / %.2f cm along the car"), *Wagon->GetName(), CouplerSlack[0].GetLocation().X, CouplerSlack[1].GetLocation().X);
 	StationSide = (GetOwner()->GetActorRightVector() | Car->GetRightVector()) >= 0.0 ? 0 : 1;
 	Dress(CarBody);
 	for (UStaticMeshComponent* Part : CarStakes)
 	{
 		Dress(Part);
+	}
+	for (UStaticMeshComponent* Part : CarCouplers)
+	{
+		Dress(Part);
+	}
+}
+
+void UOSCargoSlideComponent::MeasureCouplers()
+{
+	// A coupled car's animation slides its couplers along it (measured on docked cars: front 1.4 cm out, back 4.1 or 7.8 cm
+	// in), so couplers left in the mesh's resting pose jumped when the copy took over. How each bone stands now against that
+	// pose is how its coupler goes on the copy.
+	const USkeletalMeshComponent* Car = HiddenCar.Get();
+	const USkeletalMesh* Mesh = Car ? Car->GetSkeletalMeshAsset() : nullptr;
+	if (!Mesh)
+	{
+		return;
+	}
+	const FReferenceSkeleton& Skeleton = Mesh->GetRefSkeleton();
+	static const FName Bones[2] = { TEXT("connector_front"), TEXT("connector_back") };
+	for (int32 End = 0; End < 2; ++End)
+	{
+		CouplerSlack[End] = FTransform::Identity;
+		const int32 Bone = Skeleton.FindBoneIndex(Bones[End]);
+		if (Bone == INDEX_NONE)
+		{
+			continue;
+		}
+		FTransform Rest = FTransform::Identity;
+		for (int32 Up = Bone; Up != INDEX_NONE; Up = Skeleton.GetParentIndex(Up))
+		{
+			Rest = Rest * Skeleton.GetRefBonePose()[Up];
+		}
+		const FTransform Now = Car->GetSocketTransform(Bones[End], RTS_Component);
+		// Never far off in a coupled train; a pose not there yet (or broken) would throw the coupler away from the car.
+		if (FVector::Dist(Now.GetLocation(), Rest.GetLocation()) < CouplerMaxSlack)
+		{
+			CouplerSlack[End] = Rest.Inverse() * Now;
+		}
 	}
 }
 
@@ -1073,6 +1405,10 @@ void UOSCargoSlideComponent::HideCarCopy()
 {
 	LoaderSetHidden(CarBody, true);
 	for (UStaticMeshComponent* Part : CarStakes)
+	{
+		LoaderSetHidden(Part, true);
+	}
+	for (UStaticMeshComponent* Part : CarCouplers)
 	{
 		LoaderSetHidden(Part, true);
 	}
@@ -1096,10 +1432,19 @@ void UOSCargoSlideComponent::PlaceCarCopy(double StakesDown)
 	}
 	// The car itself while its stakes are up (and so the copy has a second to get its shaders, as in Animate).
 	const bool bCopy = StakesDown > 0.0;
+	if (!bCopy)
+	{
+		MeasureCouplers();   // as they last showed on the car itself
+	}
 	LoaderSetHidden(Car, bCopy || bCarHiddenBefore);
 	LoaderSetHidden(CarBody, !bCopy);
 	DevStats.bCarCopy |= bCopy;
 	CarBody->SetWorldTransform(Car->GetComponentTransform());
+	for (int32 End = 0; End < CarCouplers.Num(); ++End)
+	{
+		CarCouplers[End]->SetWorldTransform(CouplerSlack[End] * Car->GetComponentTransform());
+		LoaderSetHidden(CarCouplers[End], !bCopy);
+	}
 	for (int32 Side = 0; Side < CarStakes.Num(); ++Side)
 	{
 		const double Height = Side == StationSide ? 1.0 - StakesDown : 1.0;
@@ -1144,6 +1489,14 @@ void UOSCargoSlideComponent::EndPlay(const EEndPlayReason::Type EndPlayReason)
 		}
 	}
 	CarStakes.Reset();
+	for (UStaticMeshComponent* Part : CarCouplers)
+	{
+		if (Part)
+		{
+			Part->DestroyComponent();
+		}
+	}
+	CarCouplers.Reset();
 	for (UStaticMeshComponent* Part : UnderCar)
 	{
 		if (Part)

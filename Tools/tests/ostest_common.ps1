@@ -61,7 +61,8 @@ $OSTestShowFlag = 'M:\Satismod\orchestrator\SHOW-GAME'   # shared by every sessi
 function Hide-GameWindows([string]$GameRoot) {
   $p = Get-GamePids $GameRoot
   if (-not $p.Count) { return }
-  if (Test-Path $OSTestShowFlag) { [void][OSTestWin]::ShowAll([uint32[]]$p) } else { [void][OSTestWin]::HideAll([uint32[]]$p) }
+  # OSTEST_SHOW_GAME=1: this run only (film_test.ps1 -Listen), without the shared flag another session's run would see.
+  if ((Test-Path $OSTestShowFlag) -or $env:OSTEST_SHOW_GAME -eq '1') { [void][OSTestWin]::ShowAll([uint32[]]$p) } else { [void][OSTestWin]::HideAll([uint32[]]$p) }
 }
 function Find-GameDialog([string]$GameRoot) { $p = Get-GamePids $GameRoot; if ($p.Count) { [OSTestWin]::FindDialog([uint32[]]$p) } else { $null } }
 
@@ -92,18 +93,32 @@ function Save-ServerList {
   }
   if (-not $file) { Write-Host 'server list: none found, nothing to guard'; return $null }
   New-Item -ItemType Directory -Force $OSTestServerListAside | Out-Null
+  $taken = Get-Date
   $aside = Join-Path $OSTestServerListAside ('ServerManager_V2.sav.' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
   Copy-Item -LiteralPath $file -Destination $aside -Force -ErrorAction Stop
   $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash
   if ((Get-FileHash -LiteralPath $aside -Algorithm SHA256).Hash -ne $hash) { throw "server list copy differs from the original: $aside" }
   Write-Host "server list copied aside ($((Get-Item -LiteralPath $file).Length) B)"
-  [pscustomobject]@{ File = $file; Aside = $aside; Hash = $hash; Length = (Get-Item -LiteralPath $file).Length }
+  [pscustomobject]@{ File = $file; Aside = $aside; Hash = $hash; Taken = $taken; Length = (Get-Item -LiteralPath $file).Length }
+}
+# Did the user's own game (the Steam install) run since $Since? Returns why, or 'none'. Then a changed server list can be the
+# user's own change and is not ours to put back. Its log tells of a game that has quit again: test games run with their own
+# -userdir and never write there. A FactoryGame process whose path can't be read counts as the user's.
+function Get-RealGameUse([datetime]$Since) {
+  $p = Get-CimInstance Win32_Process -Filter "Name LIKE 'FactoryGame%'" | Where-Object { -not $_.ExecutablePath -or $_.ExecutablePath -like '*steamapps*' } | Select-Object -First 1
+  if ($p) { return "the real game is running (pid $($p.ProcessId))" }
+  $log = Get-ChildItem (Join-Path $env:LOCALAPPDATA 'FactoryGame\Saved\Logs') -Filter 'FactoryGame*.log' -File -ErrorAction SilentlyContinue |
+    Where-Object { $_.LastWriteTime -ge $Since } | Select-Object -First 1
+  if ($log) { return "the real game ran during the test (its log was written at $($log.LastWriteTime.ToString('HH:mm:ss')))" }
+  'none'
 }
 function Restore-ServerList($Saved, [scriptblock]$GetGame) {
   if (-not $Saved) { return }
   if (& $GetGame) { "!!! the game is still running: server list NOT checked; compare $($Saved.File) with $($Saved.Aside)"; return }
   $now = if (Test-Path -LiteralPath $Saved.File) { (Get-FileHash -LiteralPath $Saved.File -Algorithm SHA256).Hash } else { $null }
   if ($now -eq $Saved.Hash) { Remove-Item -LiteralPath $Saved.Aside -Force; 'server list unchanged'; return }
+  $real = Get-RealGameUse $Saved.Taken
+  if ($real -ne 'none') { "!!! SERVER LIST LEFT ALONE: it changed, but $real, so the change may be the user's own (copy from before the test: $($Saved.Aside))"; return }
   $was = if ($now) { "$((Get-Item -LiteralPath $Saved.File).Length) B" } else { 'missing' }
   Copy-Item -LiteralPath $Saved.Aside -Destination $Saved.File -Force
   if ((Get-FileHash -LiteralPath $Saved.File -Algorithm SHA256).Hash -eq $Saved.Hash) {

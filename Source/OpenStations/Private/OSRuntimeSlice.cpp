@@ -29,7 +29,7 @@
 
 namespace
 {
-	constexpr int32 NumSources = 8;
+	constexpr int32 NumSources = 9;
 	const TCHAR* const SourcePaths[NumSources] = {
 		TEXT("/Game/FactoryGame/Buildable/Factory/Train/Station/Mesh/SM_TrainPlatformEmpty"),
 		TEXT("/Game/FactoryGame/Buildable/Factory/Train/Station/Mesh/SM_DockingPlatform_01"),
@@ -39,9 +39,11 @@ namespace
 		TEXT("/Game/FactoryGame/Buildable/Factory/Train/Station/Mesh/SM_DockingContainerLiquid_01"),
 		TEXT("/Game/FactoryGame/Buildable/Factory/Train/Station/Mesh/SM_DockingPlatform_SKProxy_01"),
 		TEXT("/Game/FactoryGame/Buildable/Vehicle/Train/Wagon/Mesh/SM_Derailed_Freight_Wagon_Hologram"),
+		TEXT("/Game/FactoryGame/Buildable/Factory/FactoryInputs/Mesh/SM_Input_01"),
 	};
 	constexpr int32 SrcEmpty = 0, SrcFreight = 1, SrcFluid = 2, SrcStation = 3;
 	constexpr int32 SrcFreightBox = 4, SrcFluidBox = 5, SrcCrane = 6, SrcCar = 7;   // the cargo loader's
+	constexpr int32 SrcBeltPort = 8;
 
 	struct FSliceCut
 	{
@@ -64,14 +66,16 @@ namespace
 	/**
 	 * One piece of a vanilla mesh. In the vanilla mesh's frame, triangles with every corner in a drop box (or, if there are
 	 * keep boxes, without every corner in one of them) and triangles whose centroid lies in an exclude box are
-	 * dropped and the rest are clipped by the cuts. Then, in this order: + Shift; turned 180 degrees about Z (bTurn: x and
-	 * y negated; a turn, not a mirror, so decals still read right); X scaled by ScaleX; Y mirrored (bMirrorY).
+	 * dropped, the carve boxes are cut out exactly, and the rest are clipped by the cuts. Then, in this order: + Shift;
+	 * turned 180 degrees about Z (bTurn: x and y negated; a turn, not a mirror, so decals still read right); X scaled by
+	 * ScaleX; Y mirrored (bMirrorY). The mesh's collision boxes go the same way (CutBoxes).
 	 */
 	struct FSlicePart
 	{
 		int32 Source = SrcEmpty;
 		TArray<FSliceCut> Cuts;
 		TArray<FSliceBox> Excludes;
+		TArray<FSliceBox> Carves;
 		TArray<FSliceBox> DropInside;
 		TArray<FSliceBox> KeepInside;
 		FVector3f Shift = FVector3f::ZeroVector;
@@ -85,12 +89,8 @@ namespace
 		/** Also the asset: /OpenStations/Meshes/SM_OS_<Name> (a plain box of ours; its data is replaced at load). */
 		const TCHAR* Name;
 		TArray<FSlicePart> Parts;     // all from one source (the mesh takes that source's materials)
-		/** Collision boxes in the result's frame. Empty: the vanilla mesh's own boxes, cut like the visual (one part
-		 * without a turn or scale only: the decks). */
+		/** Collision boxes in the result's frame. Empty: the vanilla mesh's own boxes, cut like each part (CutBoxes). */
 		TArray<FSliceBox> OwnBoxes;
-		/** Added to the cut vanilla boxes (decks only), in the result's frame: walls the vanilla mesh shows with no
-		 * collision behind them. */
-		TArray<FSliceBox> ExtraBoxes;
 	};
 
 	FString PlaceholderPath(const TCHAR* Name)
@@ -129,8 +129,15 @@ namespace
 
 	FSliceBox MakeBox(float X0, float X1, float Y0, float Y1, float Z0, float Z1) { return { FVector3f(X0, Y0, Z0), FVector3f(X1, Y1, Z1) }; }
 
-	/** What a gantry leaves out: the vanilla deck slab and its relief (except under the tower's foot), the tower's
-	 * catwalk (that is the walkway piece) and, on the station, the name sign and its cable under the beam. */
+	/** The tower's catwalk (that is the walkway piece), vanilla -Y half. Carved, not excluded: whole triangles left spikes
+	 * and teeth along the tower. Its near edge just clears the tower's foot (Y -1469..-1284). */
+	constexpr float CatwalkEdgeY = -1283.f;
+	FSliceBox CatwalkBox() { return MakeBox(-Big, Big, CatwalkEdgeY, -780.f, 300.f, 1450.f); }
+
+	FSliceBox MirrorY(const FSliceBox& Box) { return MakeBox(Box.Min.X, Box.Max.X, -Box.Max.Y, -Box.Min.Y, Box.Min.Z, Box.Max.Z); }
+
+	/** What a gantry leaves out besides its catwalk (CatwalkBox): the vanilla deck slab and its relief (except under the
+	 * tower's foot) and, on the station, the name sign and its cable under the beam. */
 	TArray<FSliceBox> GantryExcludes(const EStyle Style)
 	{
 		const FSliceBox Foot = Style == EStyle::Station ? MakeBox(-260.f, 700.f, -1480.f, -1270.f, 105.f, 200.f) : MakeBox(-365.f, 365.f, -1480.f, -1270.f, 105.f, 200.f);
@@ -140,13 +147,21 @@ namespace
 			MakeBox(Foot.Max.X, Big, -Big, Big, 105.f, 200.f),
 			MakeBox(Foot.Min.X, Foot.Max.X, -Big, Foot.Min.Y, 105.f, 200.f),
 			MakeBox(Foot.Min.X, Foot.Max.X, Foot.Max.Y, Big, 105.f, 200.f),
-			MakeBox(-Big, Big, -1290.f, -780.f, 300.f, 1450.f),
 		};
 		if (Style == EStyle::Station)
 		{
 			Out.Add(MakeBox(-Big, Big, -1250.f, Big, 1300.f, 1755.f));
 		}
 		return Out;
+	}
+
+	/** The foot of the ladder up to a gantry's catwalk (vanilla -Y half, up to Z 555; the rest is inside CatwalkBox): it goes with
+	 * the walkway piece, not the gantry, so a gantry without a walkway keeps no stub. Its rails and rungs are parts of their
+	 * own: 238 triangles, X 372.5..453.2 (station) or 72.5..153.2 (freight and fluid), Y -1252..-1236, Z 92..555. */
+	FSliceBox LadderFootBox(const EStyle Style)
+	{
+		const float X = Style == EStyle::Station ? 370.f : 70.f;
+		return MakeBox(X, X + 85.f, -1256.f, -1234.f, 85.f, 556.f);
 	}
 
 	FSlicePart Turned(const int32 Source, TArray<FSliceCut> Cuts, TArray<FSliceBox> Excludes, const FVector3f Shift, const float ScaleX)
@@ -194,26 +209,13 @@ namespace
 		{
 			Recipe.Parts.Add(Turned(Source, { { 1, false, Tip } }, GantryExcludes(Style), FVector3f(CentreXOf(Style), TowerY, ShiftZ), FitXOf(Style)));
 		}
-		// Collision (piece frame): the tower and the beam (the station's wide top as one slab).
-		const float Reach = bCargo ? -1495.f : -1372.f;
-		const float Floor = bCargo ? CargoTop - KitZC : 102.f;
-		if (Style == EStyle::Station)
+		if (Style == EStyle::Station || !bCargo)
 		{
-			Recipe.OwnBoxes.Add(bCargo ? MakeBox(-296.f, 296.f, -60.f, 60.f, Floor, 1760.f + ShiftZ) : MakeBox(-567.f, 24.f, -60.f, 60.f, Floor, 1760.f + ShiftZ));
-			Recipe.OwnBoxes.Add(MakeBox(-800.f, 800.f, Reach, 300.f, 1760.f + ShiftZ, 2040.f + ShiftZ));
-		}
-		else if (bCargo)
-		{
-			// Measured on the cut (piece frame): tower X -219..215, Y -102..188 (the fluid tower's crane bracket; freight
-			// -78..90), foot flare X +-326 below Z 300; beam X -232..234 from the tip to Y 111 / 188, Z 954..1274.
-			const float Back = Style == EStyle::Fluid ? 190.f : 115.f;
-			Recipe.OwnBoxes.Add(MakeBox(-200.f, 200.f, -80.f, 90.f, Floor, 954.f));
-			Recipe.OwnBoxes.Add(MakeBox(-235.f, 235.f, Reach, Back, 954.f, 1275.f));
-		}
-		else
-		{
-			Recipe.OwnBoxes.Add(MakeBox(-190.f, 190.f, -60.f, 60.f, Floor, 1700.f + ShiftZ));
-			Recipe.OwnBoxes.Add(MakeBox(-225.f, 225.f, Reach, 110.f, 1700.f + ShiftZ, 2005.f + ShiftZ));
+			for (FSlicePart& Part : Recipe.Parts)
+			{
+				Part.Carves.Add(CatwalkBox());
+				Part.DropInside.Add(LadderFootBox(Style));
+			}
 		}
 		return Recipe;
 	}
@@ -235,20 +237,17 @@ namespace
 		TArray<FSliceBox> Excludes = GantryExcludes(EStyle::Station);
 		for (FSliceBox& Box : Excludes)
 		{
-			Box = MakeBox(Box.Min.X, Box.Max.X, -Box.Max.Y, -Box.Min.Y, Box.Min.Z, Box.Max.Z);
+			Box = MirrorY(Box);
 		}
 		TArray<FSliceCut> Cuts = { { 1, true, -Tip } };
 		if (bCargo)
 		{
 			Cuts.Add({ 2, true, 1300.f });
 		}
-		else
-		{
-			Recipe.OwnBoxes[0] = MakeBox(-Recipe.OwnBoxes[0].Max.X, -Recipe.OwnBoxes[0].Min.X, Recipe.OwnBoxes[0].Min.Y, Recipe.OwnBoxes[0].Max.Y,
-				Recipe.OwnBoxes[0].Min.Z, Recipe.OwnBoxes[0].Max.Z);   // the tower
-		}
 		// The last part is the one above the column (cargo) or the whole gantry.
 		Recipe.Parts.Last() = Unturned(SrcStation, MoveTemp(Cuts), MoveTemp(Excludes), FVector3f(StationCentreX, -TowerY, ShiftZ), StationFitX);
+		Recipe.Parts.Last().Carves.Add(MirrorY(CatwalkBox()));
+		Recipe.Parts.Last().DropInside.Add(MirrorY(LadderFootBox(EStyle::Station)));
 		return Recipe;
 	}
 
@@ -264,8 +263,6 @@ namespace
 		}
 		Recipe.Parts.Add(Turned(SourceOf(Style), { { 1, true, -4.f }, { 1, false, 796.f }, { 2, true, 1300.f } }, MoveTemp(Excludes),
 			FVector3f(CentreXOf(Style), -396.f, -MiddleZ), FitXOf(Style)));
-		Recipe.OwnBoxes.Add(Style == EStyle::Station ? MakeBox(-800.f, 800.f, -400.f, 400.f, 1760.f - MiddleZ, 2040.f - MiddleZ)
-			: MakeBox(-225.f, 225.f, -400.f, 400.f, 1700.f - MiddleZ, 2005.f - MiddleZ));
 		return Recipe;
 	}
 
@@ -287,38 +284,71 @@ namespace
 			Recipe.Parts.Add(Turned(SrcStation, { { 1, true, 1250.f }, { 2, true, 1700.f } }, {}, FVector3f(StationCentreX, -950.f, -MiddleZ), StationFitX));
 			Recipe.Parts.Add(Turned(SrcStation, { { 1, true, 300.f }, { 1, false, 392.f }, { 0, false, -485.f }, { 2, true, 1800.f } }, {},
 				FVector3f(StationCentreX, -700.f, -MiddleZ), StationFitX));
-			Recipe.OwnBoxes.Add(MakeBox(-800.f, 800.f, -690.f, 400.f, 1760.f - MiddleZ, 2040.f - MiddleZ));
 		}
 		else
 		{
 			Recipe.Parts.Add(Turned(SourceOf(Style), { { 1, true, 1250.f }, { 2, true, 1600.f } }, {}, FVector3f(CentreXOf(Style), -1650.f, -MiddleZ), 1.f));
-			Recipe.OwnBoxes.Add(MakeBox(-240.f, 240.f, -45.f, 400.f, 1600.f - MiddleZ, 2015.f - MiddleZ));
 		}
 		return Recipe;
 	}
 
-	/** The cargo catwalks' ladder from the ground, up the base's back wall at this X (create_assets.py BACK_LADDER_X): the
-	 * back railing leaves a gap of +-BackLadderGap over it. */
-	constexpr float BackLadderX = -340.f;
-	constexpr float BackLadderGap = 50.f;
+	/** The cargo catwalks' ladder from the ground, up the base's back wall at this X, on the crane's narrow catwalk also at
+	 * the other end (create_assets.py BACK_LADDERS): the back railing leaves a gap of +-BackLadderGap over each, from post to
+	 * post (vanilla X -661..-655 and -551..-545; 551..557 and 661..667). */
+	constexpr float BackLadderX = -606.f;
+	constexpr float BackLadderGap = 48.f;
+	constexpr float BackRailShiftY = 1383.f;
+
+	/** The stretches of the back railing between and beside the ladders' gaps (X from, to). */
+	TArray<FVector2f> BackRailRuns(const bool bBothEnds)
+	{
+		TArray<FVector2f> Runs = { FVector2f(-800.f, BackLadderX - BackLadderGap) };
+		if (bBothEnds)
+		{
+			Runs.Add(FVector2f(BackLadderX + BackLadderGap, -BackLadderX - BackLadderGap));
+			Runs.Add(FVector2f(-BackLadderX + BackLadderGap, 800.f));
+		}
+		else
+		{
+			Runs.Add(FVector2f(BackLadderX + BackLadderGap, 800.f));
+		}
+		return Runs;
+	}
 
 	/** The cargo catwalks' back railing: the catwalk's railing (vanilla Y -931..-811, above its floor top Z 790.9: the
 	 * floor under it is the main strip's, and a second copy z-fought), not turned, on the back edge (vanilla Y -811 lands on
-	 * base Y 1295), in two parts either side of the ladder's gap. */
-	void AddBackRail(FSliceRecipe& Recipe, const float ShiftZ)
+	 * base Y 1295), in parts either side of the ladders' gaps. */
+	void AddBackRail(FSliceRecipe& Recipe, const float ShiftZ, const bool bBothEnds)
 	{
-		for (const bool bRight : { false, true })
+		for (const FVector2f& Run : BackRailRuns(bBothEnds))
 		{
 			FSlicePart& Rail = Recipe.Parts.AddDefaulted_GetRef();
 			Rail.Source = SrcStation;
-			Rail.Cuts = { { 1, true, -931.f }, { 1, false, -811.f }, { 2, true, 792.f }, { 2, false, 1450.f },
-				{ 0, bRight, bRight ? BackLadderX + BackLadderGap : BackLadderX - BackLadderGap } };
-			Rail.Shift = FVector3f(0.f, 1383.f, ShiftZ);
+			Rail.Cuts = { { 1, true, -931.f }, { 1, false, -811.f }, { 2, true, 792.f }, { 2, false, 1450.f }, { 0, true, Run.X }, { 0, false, Run.Y } };
+			Rail.Shift = FVector3f(0.f, BackRailShiftY, ShiftZ);
 		}
 	}
 
-	/** Walkway: the tower's catwalk with its railing and ladder (station mesh) in the walkway's frame (its pivot is 3.72 m
-	 * from the gantry's, toward the track). On cargo bases it is raised 6 m, over the container's path, and reaches out to
+	/** The catwalk's floor top and its railing's collision (vanilla's own box: Y -877..-861, up to Z 896). */
+	constexpr float FloorTop = 791.f, RailY0 = -877.f, RailY1 = -861.f, RailTop = 896.f;
+
+	/** The front railing of a catwalk turned with this shift. */
+	void AddRailBox(FSliceRecipe& Recipe, const float ShiftY, const float ShiftZ)
+	{
+		Recipe.OwnBoxes.Add(MakeBox(-800.f, 800.f, -(RailY1 + ShiftY), -(RailY0 + ShiftY), FloorTop + ShiftZ, RailTop + ShiftZ));
+	}
+
+	/** The back railing (AddBackRail), either side of the ladders' gaps. */
+	void AddBackRailBoxes(FSliceRecipe& Recipe, const float ShiftZ, const bool bBothEnds)
+	{
+		for (const FVector2f& Run : BackRailRuns(bBothEnds))
+		{
+			Recipe.OwnBoxes.Add(MakeBox(Run.X, Run.Y, RailY0 + BackRailShiftY, RailY1 + BackRailShiftY, FloorTop + ShiftZ, RailTop + ShiftZ));
+		}
+	}
+
+	/** Walkway: the tower's catwalk with its railing and, on station bases, ladder (station mesh) in the walkway's frame (its
+	 * pivot is 3.72 m from the gantry's, toward the track). On cargo bases it is raised 6 m, over the container's path, and reaches out to
 	 * the base's back wall (base Y 1009..1315, around the gantry's column), where the ladder from the ground arrives: two
 	 * floor-only strips of the catwalk (vanilla Y -1131..-931 and -1131..-1025, inside its railing) and the back railing. */
 	FSliceRecipe WalkwayRecipe(const TCHAR* Name, const bool bCargo)
@@ -326,7 +356,8 @@ namespace
 		FSliceRecipe Recipe;
 		Recipe.Name = Name;
 		const float ShiftZ = bCargo ? 600.f - KitZC : 0.f;
-		Recipe.Parts.Add(Turned(SrcStation, { { 1, true, -1290.f }, { 1, false, -780.f }, { 2, true, 300.f }, { 2, false, 1450.f } }, {},
+		// From the tower's edge: 7 cm further in, a slice of the tower's legs came along and stood beside the gantry's own.
+		Recipe.Parts.Add(Turned(SrcStation, { { 1, true, CatwalkEdgeY }, { 1, false, -780.f }, { 2, true, 300.f }, { 2, false, 1450.f } }, {},
 			FVector3f(0.f, TowerY - 372.f, ShiftZ), 1.f));
 		if (bCargo)
 		{
@@ -334,20 +365,31 @@ namespace
 				FVector3f(0.f, TowerY - 372.f - 465.f, ShiftZ), 1.f));   // base Y 1115..1315
 			Recipe.Parts.Add(Turned(SrcStation, { { 1, true, -1131.f }, { 1, false, -1025.f }, { 2, true, 300.f }, { 2, false, 1450.f } }, {},
 				FVector3f(0.f, 739.f, ShiftZ), 1.f));                    // base Y 1009..1115
-			AddBackRail(Recipe, ShiftZ);
+			AddBackRail(Recipe, ShiftZ, false);
+			// No ladder here: vanilla's would end on the box's roof (the way up is the one at the back). Its hatch (the hole and
+			// its rim, vanilla X 345..479, Y -1265..-1103) is cut out and filled with the same floor from beside it.
+			const float X0 = 344.f, X1 = 480.f, From = -139.f, Y0 = -1270.f, Y1 = -1100.f, Z0 = 740.f, Z1 = 900.f;
+			Recipe.Parts[0].DropInside.Add(MakeBox(370.f, 455.f, -1260.f, -1204.f, 85.f, 871.f));
+			Recipe.Parts[0].Carves.Add(MakeBox(X0, X1, Y0, Y1, Z0, Z1));
+			Recipe.Parts.Add(Turned(SrcStation, { { 0, true, X0 + From }, { 0, false, X1 + From }, { 1, true, Y0 }, { 1, false, Y1 }, { 2, true, Z0 }, { 2, false, Z1 } }, {},
+				FVector3f(-From, TowerY - 372.f, ShiftZ), 1.f));
+			Recipe.OwnBoxes.Add(MakeBox(-800.f, 800.f, -180.f, 592.f, 740.f + ShiftZ, FloorTop + ShiftZ));   // the floor
+			AddRailBox(Recipe, TowerY - 372.f, ShiftZ);
+			AddBackRailBoxes(Recipe, ShiftZ, false);
+			return Recipe;
 		}
+		// The ladder's foot, down to the deck (LadderFootBox).
+		Recipe.Parts.Add(Turned(SrcStation, { { 2, false, 300.f } }, {}, FVector3f(0.f, TowerY - 372.f, 0.f), 1.f));
+		Recipe.Parts.Last().KeepInside.Add(LadderFootBox(EStyle::Station));
 		// The catwalk floor, with the hatch the ladder comes up through (create_assets.py WALKWAY_LADDERS: the ladder box at
 		// X -410, Y 211, its wall toward +Y; a climber's capsule is 40 cm). One solid box roofed the ladder over: the
 		// climber's head hit it at U +280 beside the visible opening (dev89, with the backstop holding them on the line).
-		const float FloorY1 = bCargo ? 592.f : 284.f, FloorZ0 = 740.f + ShiftZ, FloorZ1 = 800.f + ShiftZ;
-		const float HatchX0 = -467.f, HatchX1 = -354.f, HatchY0 = 129.f, HatchY1 = 284.f;   // the vanilla catwalk's own opening (dev90 log)
+		const float FloorY1 = 284.f, FloorZ0 = 740.f, FloorZ1 = FloorTop;
+		const float HatchX0 = -467.f, HatchX1 = -354.f, HatchY0 = 129.f;   // the vanilla catwalk's own opening (dev90 log)
 		Recipe.OwnBoxes.Add(MakeBox(-800.f, HatchX0, -180.f, FloorY1, FloorZ0, FloorZ1));
 		Recipe.OwnBoxes.Add(MakeBox(HatchX1, 800.f, -180.f, FloorY1, FloorZ0, FloorZ1));
 		Recipe.OwnBoxes.Add(MakeBox(HatchX0, HatchX1, -180.f, HatchY0, FloorZ0, FloorZ1));
-		if (FloorY1 > HatchY1)
-		{
-			Recipe.OwnBoxes.Add(MakeBox(HatchX0, HatchX1, HatchY1, FloorY1, FloorZ0, FloorZ1));
-		}
+		AddRailBox(Recipe, TowerY - 372.f, ShiftZ);
 		return Recipe;
 	}
 
@@ -357,8 +399,10 @@ namespace
 	{
 		FSliceRecipe Recipe = WalkwayRecipe(Name, false);
 		Recipe.Parts.Reset();
-		Recipe.Parts.Add(Unturned(SrcStation, { { 1, true, 780.f }, { 1, false, 1290.f }, { 2, true, 300.f }, { 2, false, 1450.f } }, {},
+		Recipe.Parts.Add(Unturned(SrcStation, { { 1, true, 780.f }, { 1, false, -CatwalkEdgeY }, { 2, true, 300.f }, { 2, false, 1450.f } }, {},
 			FVector3f(0.f, 372.f - TowerY, 0.f), 1.f));
+		Recipe.Parts.Add(Unturned(SrcStation, { { 2, false, 300.f } }, {}, FVector3f(0.f, 372.f - TowerY, 0.f), 1.f));
+		Recipe.Parts.Last().KeepInside.Add(MirrorY(LadderFootBox(EStyle::Station)));
 		for (FSliceBox& Box : Recipe.OwnBoxes)
 		{
 			Box = MakeBox(-Box.Max.X, -Box.Min.X, Box.Min.Y, Box.Max.Y, Box.Min.Z, Box.Max.Z);
@@ -379,8 +423,10 @@ namespace
 		TArray<FSliceCut> Strip = { { 1, true, -1131.f }, { 1, false, -811.f } };
 		Strip.Append(Height);
 		Recipe.Parts.Add(Turned(SrcStation, MoveTemp(Strip), {}, FVector3f(0.f, TowerY - 372.f - 465.f, ShiftZ), 1.f));
-		AddBackRail(Recipe, ShiftZ);
-		Recipe.OwnBoxes.Add(MakeBox(-800.f, 800.f, 272.f, 592.f, 740.f + ShiftZ, 800.f + ShiftZ));   // the floor, base Y 995..1315
+		AddBackRail(Recipe, ShiftZ, true);
+		Recipe.OwnBoxes.Add(MakeBox(-800.f, 800.f, 272.f, 592.f, 740.f + ShiftZ, FloorTop + ShiftZ));   // the floor, base Y 995..1315
+		AddRailBox(Recipe, TowerY - 372.f - 465.f, ShiftZ);
+		AddBackRailBoxes(Recipe, ShiftZ, true);
 		return Recipe;
 	}
 
@@ -398,35 +444,47 @@ namespace
 		return Recipe;
 	}
 
-	/**
-	 * The cargo decks' outer wall (deck frame, Y 1195 to the face): vanilla's collision stops 1.2 m inside the visible
-	 * wall over X -545..548, so a player walking up from outside the base went 1.2 m into it (the
-	 * vanilla platform does the same). Fills it from X -560 to 560 and floor to top, except the two port housings' mouths
-	 * (HousingX, between the Z pairs in HousingZ), which stay open in front of the housings' own boxes. Numbers from the
-	 * vanilla boxes and LOD0 (SM_DockingPlatform_01 / _02): the visible wall without collision drops from 47 / 79 m2 to
-	 * 2.6 / 0.3 m2.
-	 */
-	TArray<FSliceBox> CargoOuterWall(const float FaceY, const TArray<FVector2f>& HousingX, const TArray<float>& HousingZ)
+	/** The dark back panel of vanilla's belt port housing alone (Y -100.5, X +-98, Z 78..273; the output's is the same), moved to
+	 * Y 0: closes the belt housings on the over/under-track side bases just in front of the wall behind them (port_frames in
+	 * Tools/create_assets.py). */
+	FSliceRecipe PortBackRecipe(const TCHAR* Name)
 	{
-		constexpr float WallY = 1195.f;
-		constexpr float WallX = 560.f;
-		constexpr float Top = CargoTop;
-		TArray<FSliceBox> Out;
-		float X = -WallX;
-		for (const FVector2f& Housing : HousingX)
+		FSliceRecipe Recipe;
+		Recipe.Name = Name;
+		FSlicePart& Part = Recipe.Parts.AddDefaulted_GetRef();
+		Part.Source = SrcBeltPort;
+		Part.KeepInside.Add(MakeBox(-110.f, 110.f, -102.f, -99.f, 50.f, 290.f));
+		Part.Shift = FVector3f(0.f, 100.5f, 0.f);
+		Recipe.OwnBoxes.Add(MakeBox(-98.f, 98.f, -1.f, 1.f, 78.f, 273.f));
+		return Recipe;
+	}
+
+	/** The vanilla cargo platforms' four side ports (vanilla frame): each housing is a set of closed parts of its own in front of
+	 * a finished wall (Y 1595.8), measured X +-171..429, Z 30..290 and 430..689, Y 1539..1714. The box takes the wall's ribs
+	 * between the housings too (AddBlankWallRibs puts them back, all the way down). */
+	TArray<FSliceBox> SidePortBoxes()
+	{
+		return { MakeBox(-430.f, -170.f, 1530.f, 1716.f, 29.f, 690.5f), MakeBox(170.f, 430.f, 1530.f, 1716.f, 29.f, 690.5f) };
+	}
+
+	/** The ribs under the pipes at the top of the wall, on one side (Side -1 or 1: X +-247..353, Y 1600.4..1611.6): vanilla's run
+	 * only between the upper and lower port (Z RibZ0..RibZ1). Without ports, copies of that piece end to end, from the wall's
+	 * foot (Z 100) up into the pipes (their ends show at Z 678). */
+	void AddBlankWallRibs(FSliceRecipe& Recipe, const float Side, const float RibZ0, const float RibZ1)
+	{
+		constexpr float Foot = 100.f, Pipes = 680.f;
+		for (float Bottom = Foot; Bottom < Pipes; Bottom += RibZ1 - RibZ0)
 		{
-			Out.Add(MakeBox(X, Housing.X, WallY, FaceY, 0.f, Top));
-			float Z = 0.f;
-			for (int32 Index = 0; Index + 1 < HousingZ.Num(); Index += 2)
+			FSlicePart Part;
+			Part.Source = Recipe.Parts[0].Source;
+			Part.KeepInside.Add(MakeBox(Side > 0.f ? 246.f : -354.f, Side > 0.f ? 354.f : -246.f, 1599.f, 1612.5f, RibZ0 - 1.f, RibZ1 + 1.f));
+			Part.Shift = Recipe.Parts[0].Shift + FVector3f(0.f, 0.f, Bottom - RibZ0);
+			if (Bottom + RibZ1 - RibZ0 > Pipes)
 			{
-				Out.Add(MakeBox(Housing.X, Housing.Y, WallY, FaceY, Z, HousingZ[Index]));
-				Z = HousingZ[Index + 1];
+				Part.Cuts.Add({ 2, false, Pipes - (Bottom - RibZ0) });
 			}
-			Out.Add(MakeBox(Housing.X, Housing.Y, WallY, FaceY, Z, Top));
-			X = Housing.Y;
+			Recipe.Parts.Add(MoveTemp(Part));
 		}
-		Out.Add(MakeBox(X, WallX, WallY, FaceY, 0.f, Top));
-		return Out;
 	}
 
 	const TArray<FSliceRecipe>& Recipes()
@@ -434,27 +492,41 @@ namespace
 		static const TArray<FSliceRecipe> List = []
 		{
 			TArray<FSliceRecipe> Out;
-			// Decks (Modular Stations 2.0 geometry): the outer strip of each vanilla platform, shifted so its far edge is at Y ~1314.
-			auto Deck = [&Out](const TCHAR* Name, const int32 Source, TArray<FSliceCut> Cuts, const float ShiftY, const bool bMirror,
-				TArray<FSliceBox> ExtraBoxes = {})
+			// Decks: the outer strip of each vanilla platform. All shifted by the same 400: the vanilla platforms' edges are the
+			// same profile, so decks of any two kinds meet flush (the station's was shifted 385, a 15 cm step at the joint).
+			auto Deck = [&Out](const TCHAR* Name, const int32 Source, TArray<FSliceCut> Cuts, const float ShiftY, const bool bMirror) -> FSliceRecipe&
 			{
 				FSliceRecipe Recipe;
 				Recipe.Name = Name;
-				Recipe.ExtraBoxes = MoveTemp(ExtraBoxes);
 				FSlicePart Part;
 				Part.Source = Source;
 				Part.Cuts = MoveTemp(Cuts);
 				Part.Shift = FVector3f(0.f, ShiftY, 0.f);
 				Part.bMirrorY = bMirror;
 				Recipe.Parts.Add(MoveTemp(Part));
-				Out.Add(MoveTemp(Recipe));
+				return Out.Add_GetRef(MoveTemp(Recipe));
 			};
-			Deck(TEXT("Deck_Station"), SrcEmpty, { { 1, true, 800.f }, { 1, false, 1699.f } }, -385.f, false);
-			Deck(TEXT("Deck_StationRight"), SrcEmpty, { { 1, true, 800.f }, { 1, false, 1699.f } }, -385.f, true);
-			Deck(TEXT("Deck_Freight"), SrcFreight, { { 1, true, 800.f }, { 2, false, 857.f }, { 1, false, 1714.f } }, -400.f, false,
-				CargoOuterWall(1300.f, { { -421.f, -177.f }, { 172.f, 416.f } }, { 41.f, 277.f, 442.f, 677.f }));
-			Deck(TEXT("Deck_Fluid"), SrcFluid, { { 1, true, 800.f }, { 2, false, 857.f }, { 1, false, 1714.f } }, -400.f, false,
-				CargoOuterWall(1290.f, { { -396.f, -200.f }, { 208.f, 404.f } }, { 59.f, 250.f, 464.f, 655.f }));
+			Deck(TEXT("Deck_Station"), SrcEmpty, { { 1, true, 800.f }, { 1, false, 1714.f } }, -400.f, false);
+			Deck(TEXT("Deck_StationRight"), SrcEmpty, { { 1, true, 800.f }, { 1, false, 1714.f } }, -400.f, true);
+			// Cargo decks: vanilla's own boxes cover their outer wall (deck Y 1194.5; the visible wall 1168..1204) and its ports.
+			// Never fill the wall out to the ports' rims (Y 1300): that made an invisible wall 1 m off the real one.
+			// Blank: the same platform without side ports, for the bases with ports below or above.
+			for (const bool bBlank : { false, true })
+			{
+				const TArray<FSliceCut> Cuts = { { 1, true, 800.f }, { 2, false, CargoTop }, { 1, false, 1714.f } };
+				for (int32 Kind = 0; Kind < 2; ++Kind)
+				{
+					const bool bFluid = Kind == 1;
+					FSliceRecipe& Recipe = Deck(bFluid ? (bBlank ? TEXT("Deck_FluidBlank") : TEXT("Deck_Fluid")) : (bBlank ? TEXT("Deck_FreightBlank") : TEXT("Deck_Freight")),
+						bFluid ? SrcFluid : SrcFreight, Cuts, -400.f, false);
+					if (bBlank)
+					{
+						Recipe.Parts[0].DropInside = SidePortBoxes();
+						AddBlankWallRibs(Recipe, -1.f, bFluid ? 236.7f : 289.9f, bFluid ? 484.3f : 430.3f);
+						AddBlankWallRibs(Recipe, 1.f, bFluid ? 240.1f : 289.9f, bFluid ? 484.3f : 430.3f);
+					}
+				}
+			}
 			Out.Add(GantryRecipe(TEXT("Gantry_Station_S"), EStyle::Station, false));
 			Out.Add(GantryRecipe(TEXT("Gantry_Station_C"), EStyle::Station, true));
 			Out.Add(FarGantryRecipe(TEXT("Gantry_Station_S_Far"), false));
@@ -474,6 +546,7 @@ namespace
 			Out.Add(FarWalkwayRecipe(TEXT("Walkway_F")));
 			Out.Add(CraneWalkwayRecipe(TEXT("Walkway_K")));
 			Out.Add(NameSignRecipe(TEXT("NameSign")));
+			Out.Add(PortBackRecipe(TEXT("PortBack")));
 			return Out;
 		}();
 		return List;
@@ -547,7 +620,6 @@ namespace
 		// One whole plank of it (Y 960.4..1010.4), a closed box: cut anywhere else it's a hollow shell one can see through.
 		Out.Emplace(ELoaderMesh::Slat, LoaderPartRecipe(TEXT("Loader_Slat"), SrcCrane, { CraneLid }, {}, { { 1, true, 960.3f }, { 1, false, 1010.5f } }, FVector3f(0.f, -960.4f, -833.f)));
 		Out.Emplace(ELoaderMesh::Claw, LoaderPartRecipe(TEXT("Loader_Claw"), SrcCrane, { CraneClaw }, {}, {}, FVector3f(-416.5f, 262.f, -1410.f)));
-		Out.Emplace(ELoaderMesh::CarBody, LoaderPartRecipe(TEXT("Loader_CarBody"), SrcCar, {}, BothSides, {}, FVector3f::ZeroVector));
 		Out.Emplace(ELoaderMesh::CarStakesRight, LoaderPartRecipe(TEXT("Loader_CarStakesRight"), SrcCar, CarStakeBoxes(1.f), {}, {}, FVector3f(0.f, 0.f, -282.f)));
 		Out.Emplace(ELoaderMesh::CarStakesLeft, LoaderPartRecipe(TEXT("Loader_CarStakesLeft"), SrcCar, CarStakeBoxes(-1.f), {}, {}, FVector3f(0.f, 0.f, -282.f)));
 		// The over-track bases' box: the container is hoisted up through its bottom, so its ribbed floor goes (110 triangles,
@@ -556,16 +628,33 @@ namespace
 		// The freight box on fluid bases too: the fluid box's front curves in to 3.9 m wide at the bottom, narrower than a tank.
 		Out.Emplace(ELoaderMesh::OverBox, LoaderPartRecipe(TEXT("Loader_OverBox"), SrcFreightBox, {},
 			{ MakeBox(-735.f, 740.f, -263.f, 291.f, -557.f, -551.f), MakeBox(-760.f, 760.f, -290.f, 295.f, -33.f, -27.f) }, {}, FVector3f::ZeroVector));
-		// The under-track lift's car: the car without its stakes or couplers, and each coupler on its own, its origin on the
-		// pivot it swings and retracts about. Couplers measured on the car (car frame): X +-740.8..814.3, |Y| <= 36.9,
-		// Z 214..261 (the stake tops at 472 put the car frame 29.3 below the exports this came from); the car body ends at 754.
+		// The loaders' car: the car without its stakes or couplers. The couplers are apart because a car's animation slides
+		// them along it (OSCargoSlideComponent.cpp, MeasureCouplers): whole for the side loader; for the under-track lift the
+		// head on its own, its origin on the pivot it swings and retracts about, and the drawbar. Heads measured on the car
+		// (car frame): X +-740.8..814.3, |Y| <= 36.9, Z 214..261 (the stake tops at 472 put the car frame 29.3 below the
+		// exports this came from); the car body ends at 754.
 		const FSliceBox CouplerFront = MakeBox(738.f, 822.f, -42.f, 42.f, 205.f, 270.f);
 		const FSliceBox CouplerBack = MakeBox(-822.f, -738.f, -42.f, 42.f, 205.f, 270.f);
+		// The drawbar, measured: X +-681.3..743.7, |Y| <= 20.3, Z 220.5..254.9. It runs through a plate (X 675..727) whose
+		// triangles all reach |Y| 32, so this narrow box leaves the plate on the frame.
+		const FSliceBox DrawbarFront = MakeBox(680.f, 746.f, -21.5f, 21.5f, 219.f, 256.f);
+		const FSliceBox DrawbarBack = MakeBox(-746.f, -680.f, -21.5f, 21.5f, 219.f, 256.f);
 		TArray<FSliceBox> FrameDrops = BothSides;
-		FrameDrops.Append({ CouplerFront, CouplerBack });
+		FrameDrops.Append({ CouplerFront, CouplerBack, DrawbarFront, DrawbarBack });
+		Out.Emplace(ELoaderMesh::CarWholeCouplerFront, LoaderPartRecipe(TEXT("Loader_CarWholeCouplerFront"), SrcCar, { CouplerFront, DrawbarFront }, {}, {}, FVector3f::ZeroVector));
+		Out.Emplace(ELoaderMesh::CarWholeCouplerBack, LoaderPartRecipe(TEXT("Loader_CarWholeCouplerBack"), SrcCar, { CouplerBack, DrawbarBack }, {}, {}, FVector3f::ZeroVector));
+		Out.Emplace(ELoaderMesh::CarDrawbarFront, LoaderPartRecipe(TEXT("Loader_CarDrawbarFront"), SrcCar, { DrawbarFront }, { CouplerFront }, {}, FVector3f::ZeroVector));
+		Out.Emplace(ELoaderMesh::CarDrawbarBack, LoaderPartRecipe(TEXT("Loader_CarDrawbarBack"), SrcCar, { DrawbarBack }, { CouplerBack }, {}, FVector3f::ZeroVector));
 		Out.Emplace(ELoaderMesh::CarFrame, LoaderPartRecipe(TEXT("Loader_CarFrame"), SrcCar, {}, FrameDrops, {}, FVector3f::ZeroVector));
-		Out.Emplace(ELoaderMesh::CarCouplerFront, LoaderPartRecipe(TEXT("Loader_CarCouplerFront"), SrcCar, { CouplerFront }, {}, {}, FVector3f(-750.f, 0.f, -237.f)));
-		Out.Emplace(ELoaderMesh::CarCouplerBack, LoaderPartRecipe(TEXT("Loader_CarCouplerBack"), SrcCar, { CouplerBack }, {}, {}, FVector3f(750.f, 0.f, -237.f)));
+		// The knuckle: the hook on the head's +X end, +Y side (front coupler, top view: X 783..814, Y -8.5..26), turning on its
+		// pin at X 800, Y 18 (the small square post in the plot); the back coupler's is the same turned about Z. Split by whole
+		// triangles (all corners inside: the knuckle; any outside: the head), so the two pieces leave no gap between them.
+		const FSliceBox KnuckleFront = MakeBox(783.f, 822.f, -8.5f, 42.f, 205.f, 270.f);
+		const FSliceBox KnuckleBack = MakeBox(-822.f, -783.f, -42.f, 8.5f, 205.f, 270.f);
+		Out.Emplace(ELoaderMesh::CarCouplerFront, LoaderPartRecipe(TEXT("Loader_CarCouplerFront"), SrcCar, { CouplerFront }, { KnuckleFront }, {}, FVector3f(-750.f, 0.f, -237.f)));
+		Out.Emplace(ELoaderMesh::CarCouplerBack, LoaderPartRecipe(TEXT("Loader_CarCouplerBack"), SrcCar, { CouplerBack }, { KnuckleBack }, {}, FVector3f(750.f, 0.f, -237.f)));
+		Out.Emplace(ELoaderMesh::CarKnuckleFront, LoaderPartRecipe(TEXT("Loader_CarKnuckleFront"), SrcCar, { KnuckleFront }, {}, {}, FVector3f(-800.f, -18.f, -237.f)));
+		Out.Emplace(ELoaderMesh::CarKnuckleBack, LoaderPartRecipe(TEXT("Loader_CarKnuckleBack"), SrcCar, { KnuckleBack }, {}, {}, FVector3f(800.f, 18.f, -237.f)));
 		return Out;
 	}
 
@@ -614,7 +703,7 @@ namespace
 	int32 GRebuilt = 0;
 	TWeakObjectPtr<UPackage> GCopyPackages[NumSources];
 	TWeakObjectPtr<UStaticMesh> GCopyMeshes[NumSources];
-	int32 GLoadResults[NumSources] = { -1, -1, -1, -1, -1, -1, -1, -1 };   // EAsyncLoadingResult (4: succeeded)
+	int32 GLoadResults[NumSources] = { -1, -1, -1, -1, -1, -1, -1, -1, -1 };   // EAsyncLoadingResult (4: succeeded)
 	UStaticMesh* GLoaderMeshes[int32(ELoaderMesh::Count)] = {};   // rooted
 
 	double Mb(uint64 Bytes) { return double(Bytes) / (1024.0 * 1024.0); }
@@ -707,7 +796,7 @@ namespace
 		GHookCycles.fetch_add(FPlatformTime::Cycles64() - Start, std::memory_order_relaxed);
 	}
 
-	// ---- Collision: the vanilla mesh's simple boxes, kept to the recipe's cut planes ----
+	// ---- Collision: the vanilla mesh's simple boxes, cut like the visible parts ----
 
 	struct FBoxStats
 	{
@@ -715,76 +804,135 @@ namespace
 		double MaxOverhang = 0.0;
 	};
 
-	TArray<FKBoxElem> CutBoxes(const TArray<FKBoxElem>& Boxes, const FSlicePart& Recipe, FBoxStats& Stats)
+	/** The station's roof has one convex shape besides its boxes (its rounded corners, vanilla X -699..-244, Z 1768..1917);
+	 * a convex would have to be cooked, so four strips stand in for it (at most 1.5 m off its rounded edge). */
+	void AddStationRoofStrips(TArray<FKBoxElem>& Boxes)
+	{
+		constexpr float Z0 = 1767.6f, Z1 = 1917.f;
+		for (const FSliceBox& Strip : { MakeBox(-699.f, -608.f, -870.f, 909.f, Z0, Z1), MakeBox(-608.f, -517.f, -1096.f, 1119.f, Z0, Z1),
+			MakeBox(-517.f, -380.f, -1270.f, 1289.f, Z0, Z1), MakeBox(-380.f, -243.75f, -1393.f, 1418.f, Z0, Z1) })
+		{
+			const FVector3f Size = Strip.Max - Strip.Min;
+			Boxes.Emplace_GetRef(Size.X, Size.Y, Size.Z).Center = FVector((Strip.Min + Strip.Max) * 0.5f);
+		}
+	}
+
+	enum class EBoxCut : uint8 { Whole, Clipped, Straddling, Dropped };
+
+	/** One cut plane through a (rotated) box. */
+	EBoxCut CutBox(FKBoxElem& Box, const FSliceCut& Cut, FBoxStats& Stats)
 	{
 		constexpr double Tolerance = 0.5;
+		const FQuat Rotation = Box.Rotation.Quaternion();
+		const FVector Axes[3] = { Rotation.GetAxisX(), Rotation.GetAxisY(), Rotation.GetAxisZ() };
+		const double Half[3] = { Box.X * 0.5, Box.Y * 0.5, Box.Z * 0.5 };
+		double Components[3];
+		double Reach = 0.0;
+		int32 Aligned = INDEX_NONE;
+		for (int32 K = 0; K < 3; ++K)
+		{
+			Components[K] = FMath::Abs(Axes[K][Cut.Axis]);
+			Reach += Components[K] * Half[K];
+			if (Components[K] > 0.99)   // within ~8 degrees
+			{
+				Aligned = K;
+			}
+		}
+		const double Lo = Box.Center[Cut.Axis] - Reach;
+		const double Hi = Box.Center[Cut.Axis] + Reach;
+		if (Cut.bKeepAbove ? Lo >= Cut.Value - Tolerance : Hi <= Cut.Value + Tolerance)
+		{
+			return EBoxCut::Whole;
+		}
+		if (Cut.bKeepAbove ? Hi <= Cut.Value + Tolerance : Lo >= Cut.Value - Tolerance)
+		{
+			return EBoxCut::Dropped;
+		}
+		if (Aligned != INDEX_NONE)
+		{
+			// Shrink the box along its (nearly) aligned axis so it ends on the plane, moving its centre along that
+			// axis, so a slightly tilted box (vanilla wall panels, ~5 degrees) keeps its line. The other axes' reach
+			// stays within the new extent.
+			const double NewLo = Cut.bKeepAbove ? Cut.Value : Lo;
+			const double NewHi = Cut.bKeepAbove ? Hi : Cut.Value;
+			const double Others = Reach - Components[Aligned] * Half[Aligned];
+			const double NewHalf = ((NewHi - NewLo) * 0.5 - Others) / Components[Aligned];
+			if (NewHalf <= 1.0)
+			{
+				return EBoxCut::Dropped;
+			}
+			const double Travel = ((NewLo + NewHi) * 0.5 - Box.Center[Cut.Axis]) / Axes[Aligned][Cut.Axis];
+			Box.Center += Axes[Aligned] * Travel;
+			(Aligned == 0 ? Box.X : Aligned == 1 ? Box.Y : Box.Z) = float(NewHalf * 2.0);
+			return EBoxCut::Clipped;
+		}
+		// A diagonal box (vanilla corner braces): can't be cut as a box; keep it only if it is mostly on our side.
+		if (Cut.bKeepAbove ? Box.Center[Cut.Axis] < Cut.Value : Box.Center[Cut.Axis] > Cut.Value)
+		{
+			return EBoxCut::Dropped;
+		}
+		Stats.MaxOverhang = FMath::Max(Stats.MaxOverhang, Cut.bKeepAbove ? Cut.Value - Lo : Hi - Cut.Value);
+		return EBoxCut::Straddling;
+	}
+
+	/** What an exclude or carve box leaves of a collision box: nothing if it holds the box's centre; else, if they overlap,
+	 * the box is cut back at the face that costs it least. */
+	EBoxCut CarveBox(FKBoxElem& Box, const FSliceBox& Carve, FBoxStats& Stats)
+	{
+		if (Carve.Contains(FVector3f(Box.Center)))
+		{
+			return EBoxCut::Dropped;
+		}
+		constexpr double Tolerance = 0.5;
+		const FBox Bounds = Box.CalcAABB(FTransform::Identity, 1.f);
+		FSliceCut Best{ INDEX_NONE, false, 0.f };
+		double BestTrim = 0.0;
+		for (int32 Axis = 0; Axis < 3; ++Axis)
+		{
+			const double Min = Carve.Min[Axis], Max = Carve.Max[Axis];
+			if (Bounds.Max[Axis] <= Min + Tolerance || Bounds.Min[Axis] >= Max - Tolerance)
+			{
+				return EBoxCut::Whole;
+			}
+			const bool bBelow = Box.Center[Axis] < Min, bAbove = Box.Center[Axis] > Max;
+			const double Trim = bBelow ? Bounds.Max[Axis] - Min : Max - Bounds.Min[Axis];
+			if ((bBelow || bAbove) && (Best.Axis == INDEX_NONE || Trim < BestTrim))
+			{
+				Best = { Axis, bAbove, float(bAbove ? Max : Min) };
+				BestTrim = Trim;
+			}
+		}
+		return CutBox(Box, Best, Stats);
+	}
+
+	/** A mesh's collision boxes, cut, moved, turned and scaled like one visible part (see FSlicePart). */
+	TArray<FKBoxElem> CutBoxes(const TArray<FKBoxElem>& Boxes, const FSlicePart& Part, FBoxStats& Stats)
+	{
 		TArray<FKBoxElem> Result;
 		for (const FKBoxElem& Original : Boxes)
 		{
 			++Stats.Vanilla;
 			FKBoxElem Box = Original;
-			bool bDropped = false, bClipped = false, bStraddling = false;
-			for (const FSliceCut& Cut : Recipe.Cuts)
+			const FVector3f Centre(Box.Center);
+			auto Holds = [&Centre](const FSliceBox& Slice) { return Slice.Contains(Centre); };
+			bool bClipped = false, bStraddling = false;
+			bool bDropped = Part.DropInside.ContainsByPredicate(Holds) || (Part.KeepInside.Num() > 0 && !Part.KeepInside.ContainsByPredicate(Holds));
+			auto Apply = [&](const EBoxCut Cut)
 			{
-				const FQuat Rotation = Box.Rotation.Quaternion();
-				const FVector Axes[3] = { Rotation.GetAxisX(), Rotation.GetAxisY(), Rotation.GetAxisZ() };
-				const double Half[3] = { Box.X * 0.5, Box.Y * 0.5, Box.Z * 0.5 };
-				double Components[3];
-				double Reach = 0.0;
-				int32 Aligned = INDEX_NONE;
-				for (int32 K = 0; K < 3; ++K)
+				bDropped |= Cut == EBoxCut::Dropped;
+				bClipped |= Cut == EBoxCut::Clipped;
+				bStraddling |= Cut == EBoxCut::Straddling;
+			};
+			for (const TArray<FSliceBox>* Carves : { &Part.Excludes, &Part.Carves })
+			{
+				for (int32 Index = 0; Index < Carves->Num() && !bDropped; ++Index)
 				{
-					Components[K] = FMath::Abs(Axes[K][Cut.Axis]);
-					Reach += Components[K] * Half[K];
-					if (Components[K] > 0.99)   // within ~8 degrees
-					{
-						Aligned = K;
-					}
+					Apply(CarveBox(Box, (*Carves)[Index], Stats));
 				}
-				const double Lo = Box.Center[Cut.Axis] - Reach;
-				const double Hi = Box.Center[Cut.Axis] + Reach;
-				const bool bInside = Cut.bKeepAbove ? Lo >= Cut.Value - Tolerance : Hi <= Cut.Value + Tolerance;
-				const bool bOutside = Cut.bKeepAbove ? Hi <= Cut.Value + Tolerance : Lo >= Cut.Value - Tolerance;
-				if (bInside)
-				{
-					continue;
-				}
-				if (bOutside)
-				{
-					bDropped = true;
-					break;
-				}
-				if (Aligned != INDEX_NONE)
-				{
-					// Shrink the box along its (nearly) aligned axis so it ends on the plane, moving its centre along that
-					// axis, so a slightly tilted box (vanilla wall panels, ~5 degrees) keeps its line. The other axes' reach
-					// stays within the new extent.
-					const double NewLo = Cut.bKeepAbove ? Cut.Value : Lo;
-					const double NewHi = Cut.bKeepAbove ? Hi : Cut.Value;
-					const double Others = Reach - Components[Aligned] * Half[Aligned];
-					const double NewHalf = ((NewHi - NewLo) * 0.5 - Others) / Components[Aligned];
-					if (NewHalf <= 1.0)
-					{
-						bDropped = true;
-						break;
-					}
-					const double Travel = ((NewLo + NewHi) * 0.5 - Box.Center[Cut.Axis]) / Axes[Aligned][Cut.Axis];
-					Box.Center += Axes[Aligned] * Travel;
-					(Aligned == 0 ? Box.X : Aligned == 1 ? Box.Y : Box.Z) = float(NewHalf * 2.0);
-					bClipped = true;
-				}
-				else
-				{
-					// A diagonal box (vanilla corner braces): can't be cut as a box; keep it only if it is mostly on our side.
-					const bool bCentreKept = Cut.bKeepAbove ? Box.Center[Cut.Axis] >= Cut.Value : Box.Center[Cut.Axis] <= Cut.Value;
-					if (!bCentreKept)
-					{
-						bDropped = true;
-						break;
-					}
-					bStraddling = true;
-					Stats.MaxOverhang = FMath::Max(Stats.MaxOverhang, Cut.bKeepAbove ? Cut.Value - Lo : Hi - Cut.Value);
-				}
+			}
+			for (int32 Index = 0; Index < Part.Cuts.Num() && !bDropped; ++Index)
+			{
+				Apply(CutBox(Box, Part.Cuts[Index], Stats));
 			}
 			if (bDropped)
 			{
@@ -794,8 +942,23 @@ namespace
 			Stats.Kept += 1;
 			Stats.Clipped += bClipped ? 1 : 0;
 			Stats.Straddling += bStraddling ? 1 : 0;
-			Box.Center += FVector(Recipe.Shift.X, Recipe.Shift.Y, Recipe.Shift.Z);
-			if (Recipe.bMirrorY)
+			Box.Center += FVector(Part.Shift);
+			if (Part.bTurn)
+			{
+				Box.Center = FVector(-Box.Center.X, -Box.Center.Y, Box.Center.Z);
+				Box.Rotation = (FQuat(FVector::ZAxisVector, UE_DOUBLE_PI) * Box.Rotation.Quaternion()).Rotator();
+			}
+			if (Part.ScaleX != 1.f)
+			{
+				// Each side by how much its own axis is stretched: exact for upright boxes, close for the towers' slanted legs.
+				const FQuat Rotation = Box.Rotation.Quaternion();
+				const FVector Stretch(Part.ScaleX, 1.0, 1.0);
+				Box.Center.X *= Part.ScaleX;
+				Box.X *= float((Rotation.GetAxisX() * Stretch).Size());
+				Box.Y *= float((Rotation.GetAxisY() * Stretch).Size());
+				Box.Z *= float((Rotation.GetAxisZ() * Stretch).Size());
+			}
+			if (Part.bMirrorY)
 			{
 				// Mirror the axes, then flip one so the frame stays right-handed (a box is symmetric along each axis).
 				Box.Center.Y = -Box.Center.Y;
@@ -886,6 +1049,44 @@ namespace
 			}
 		}
 		Polygon = MoveTemp(Out);
+	}
+
+	/** Replaces Pieces with what of them lies outside Box: up to six convex pieces each, or the piece itself if it misses. */
+	void CarveBox(TArray<FPolygon>& Pieces, const FSliceBox& Box, int32 NumUVs)
+	{
+		constexpr float Touch = 0.01f;   // a corner on the box's face is not outside it
+		TArray<FPolygon> Out;
+		for (const FPolygon& Piece : Pieces)
+		{
+			FPolygon Rest = Piece;
+			TArray<FPolygon> Outside;
+			for (int32 Side = 0; Side < 6 && Rest.Num() >= 3; ++Side)
+			{
+				const int32 Axis = Side / 2;
+				const bool bAbove = Side % 2 == 1;
+				const float Value = bAbove ? Box.Max[Axis] : Box.Min[Axis];
+				if (!Rest.ContainsByPredicate([&](const FCorner& C) { return bAbove ? C.Position[Axis] > Value + Touch : C.Position[Axis] < Value - Touch; }))
+				{
+					continue;
+				}
+				FPolygon Beyond = Rest;
+				ClipPolygon(Beyond, { Axis, bAbove, Value }, NumUVs);
+				if (Beyond.Num() >= 3)
+				{
+					Outside.Add(MoveTemp(Beyond));
+				}
+				ClipPolygon(Rest, { Axis, !bAbove, Value }, NumUVs);
+			}
+			if (Rest.Num() >= 3)
+			{
+				Out.Append(MoveTemp(Outside));
+			}
+			else
+			{
+				Out.Add(Piece);   // it never reached the box: whole, not in slivers
+			}
+		}
+		Pieces = MoveTemp(Out);
 	}
 
 	void TransformCorner(FCorner& C, const FSlicePart& Recipe)
@@ -1001,14 +1202,14 @@ namespace
 			}
 			for (uint32 T = 0; T < Section.NumTriangles; ++T)
 			{
-				FPolygon Polygon;
+				FPolygon Whole;
 				for (int32 K = 0; K < 3; ++K)
 				{
-					Polygon.Add(MakeCorner(LOD.Indices[Section.FirstIndex + T * 3 + K]));
+					Whole.Add(MakeCorner(LOD.Indices[Section.FirstIndex + T * 3 + K]));
 				}
-				const auto WhollyIn = [&Polygon](const FSliceBox& Box)
+				const auto WhollyIn = [&Whole](const FSliceBox& Box)
 				{
-					return Box.Contains(Polygon[0].Position) && Box.Contains(Polygon[1].Position) && Box.Contains(Polygon[2].Position);
+					return Box.Contains(Whole[0].Position) && Box.Contains(Whole[1].Position) && Box.Contains(Whole[2].Position);
 				};
 				if (Recipe.DropInside.ContainsByPredicate(WhollyIn) || (Recipe.KeepInside.Num() > 0 && !Recipe.KeepInside.ContainsByPredicate(WhollyIn)))
 				{
@@ -1016,53 +1217,61 @@ namespace
 				}
 				if (Recipe.Excludes.Num() > 0)
 				{
-					const FVector3f Centroid = (Polygon[0].Position + Polygon[1].Position + Polygon[2].Position) / 3.f;
+					const FVector3f Centroid = (Whole[0].Position + Whole[1].Position + Whole[2].Position) / 3.f;
 					if (Recipe.Excludes.ContainsByPredicate([&Centroid](const FSliceBox& Excluded) { return Excluded.Contains(Centroid); }))
 					{
 						continue;
 					}
 				}
-				for (const FSliceCut& Cut : Recipe.Cuts)
+				TArray<FPolygon> Pieces = { MoveTemp(Whole) };
+				for (const FSliceBox& Carve : Recipe.Carves)
 				{
-					ClipPolygon(Polygon, Cut, LOD.NumUVs);
+					CarveBox(Pieces, Carve, LOD.NumUVs);
+				}
+				for (FPolygon& Polygon : Pieces)
+				{
+					for (const FSliceCut& Cut : Recipe.Cuts)
+					{
+						ClipPolygon(Polygon, Cut, LOD.NumUVs);
+						if (Polygon.Num() < 3)
+						{
+							break;
+						}
+					}
 					if (Polygon.Num() < 3)
 					{
-						break;
+						continue;
 					}
-				}
-				if (Polygon.Num() < 3)
-				{
-					continue;
-				}
-				for (FCorner& C : Polygon)
-				{
-					TransformCorner(C, Recipe);
-				}
-				if (Recipe.bMirrorY)
-				{
-					Algo::Reverse(Polygon);   // a mirror flips the winding; reverse it back
-				}
-				FPolygonGroupID Group;
-				if (const FPolygonGroupID* Found = Groups.Find(Section.MaterialIndex))
-				{
-					Group = *Found;
-				}
-				else
-				{
-					Group = Description.CreatePolygonGroup();
-					SlotNames[Group] = Materials.IsValidIndex(Section.MaterialIndex) ? Materials[Section.MaterialIndex].MaterialSlotName : NAME_None;
-					Groups.Add(Section.MaterialIndex, Group);
-				}
-				TArray<FVertexInstanceID, TInlineAllocator<12>> Instances;
-				for (const FCorner& C : Polygon)
-				{
-					Instances.Add(Emit(C));
-				}
-				for (int32 K = 1; K + 1 < Instances.Num(); ++K)
-				{
-					const FVertexInstanceID Triangle[3] = { Instances[0], Instances[K], Instances[K + 1] };
-					Description.CreateTriangle(Group, MakeArrayView(Triangle, 3));
-					++Triangles;
+					for (FCorner& C : Polygon)
+					{
+						TransformCorner(C, Recipe);
+					}
+					if (Recipe.bMirrorY)
+					{
+						Algo::Reverse(Polygon);   // a mirror flips the winding; reverse it back
+					}
+					FPolygonGroupID Group;
+					if (const FPolygonGroupID* Found = Groups.Find(Section.MaterialIndex))
+					{
+						Group = *Found;
+					}
+					else
+					{
+						Group = Description.CreatePolygonGroup();
+						SlotNames[Group] = Materials.IsValidIndex(Section.MaterialIndex) ? Materials[Section.MaterialIndex].MaterialSlotName : NAME_None;
+						Groups.Add(Section.MaterialIndex, Group);
+					}
+					TArray<FVertexInstanceID, TInlineAllocator<12>> Instances;
+					for (const FCorner& C : Polygon)
+					{
+						Instances.Add(Emit(C));
+					}
+					for (int32 K = 1; K + 1 < Instances.Num(); ++K)
+					{
+						const FVertexInstanceID Triangle[3] = { Instances[0], Instances[K], Instances[K + 1] };
+						Description.CreateTriangle(Group, MakeArrayView(Triangle, 3));
+						++Triangles;
+					}
 				}
 			}
 		}
@@ -1176,7 +1385,6 @@ namespace
 
 			const double CollisionStart = FPlatformTime::Seconds();
 			FBoxStats Stats;
-			int32 Added = 0;
 			TArray<FKBoxElem> Boxes;
 			TArray<FKSphylElem> Capsules;
 			if (Recipe.OwnBoxes.Num() > 0)
@@ -1189,17 +1397,20 @@ namespace
 				}
 				Stats.Kept = Boxes.Num();
 			}
-			else if (const UBodySetup* VanillaBody = Vanilla->GetBodySetup(); VanillaBody && Recipe.Parts.Num() == 1
-				&& !Recipe.Parts[0].bTurn && Recipe.Parts[0].ScaleX == 1.f)
+			else if (const UBodySetup* VanillaBody = Vanilla->GetBodySetup())
 			{
-				Boxes = CutBoxes(VanillaBody->AggGeom.BoxElems, Recipe.Parts[0], Stats);
-				Capsules = KeepCapsules(VanillaBody->AggGeom.SphylElems, Recipe.Parts[0]);
-				for (const FSliceBox& Extra : Recipe.ExtraBoxes)
+				TArray<FKBoxElem> Vanillas = VanillaBody->AggGeom.BoxElems;
+				if (Recipe.Parts[0].Source == SrcStation)
 				{
-					const FVector3f Size = Extra.Max - Extra.Min;
-					FKBoxElem& Made = Boxes.Emplace_GetRef(Size.X, Size.Y, Size.Z);
-					Made.Center = FVector((Extra.Min + Extra.Max) * 0.5f);
-					++Added;
+					AddStationRoofStrips(Vanillas);
+				}
+				for (const FSlicePart& Part : Recipe.Parts)
+				{
+					Boxes.Append(CutBoxes(Vanillas, Part, Stats));
+				}
+				if (!Recipe.Parts[0].bTurn)
+				{
+					Capsules = KeepCapsules(VanillaBody->AggGeom.SphylElems, Recipe.Parts[0]);
 				}
 			}
 			const double CollisionMs = (FPlatformTime::Seconds() - CollisionStart) * 1000.0;
@@ -1264,8 +1475,8 @@ namespace
 			Geometry.SphylElems = Capsules;
 			const FBox BoxBounds = Geometry.CalcAABB(FTransform::Identity);
 			const TCHAR* const Verdict = !bCanRender ? TEXT("server") : bRebuilt ? TEXT("OK") : TEXT("FALLBACK");
-			UE_LOG(LogOpenStations, Log, TEXT("Mesh %s [%s]: visual %s; collision %d vanilla boxes -> %d (clipped %d, straddling %d, worst overhang %.0f cm, dropped %d) + %d added + %d capsules, bounds %s..%s, %.2f ms"),
-				Recipe.Name, Verdict, *Visual, Stats.Vanilla, Stats.Kept, Stats.Clipped, Stats.Straddling, Stats.MaxOverhang, Stats.Dropped, Added, Capsules.Num(),
+			UE_LOG(LogOpenStations, Log, TEXT("Mesh %s [%s]: visual %s; collision %d vanilla boxes -> %d (clipped %d, straddling %d, worst overhang %.0f cm, dropped %d) + %d capsules, bounds %s..%s, %.2f ms"),
+				Recipe.Name, Verdict, *Visual, Stats.Vanilla, Stats.Kept, Stats.Clipped, Stats.Straddling, Stats.MaxOverhang, Stats.Dropped, Capsules.Num(),
 				*BoxBounds.Min.ToCompactString(), *BoxBounds.Max.ToCompactString(), CollisionMs);
 			if (bCanRender && !bRebuilt)
 			{

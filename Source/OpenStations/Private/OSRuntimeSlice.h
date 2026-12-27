@@ -31,13 +31,18 @@ namespace OpenStations::RuntimeSlice
 		Lid,             // the hidden crane's ribbed lid: 14.5 x 5 m, 31 cm thick, centred, its top up
 		Slat,            // a 72 cm strip of it, along +Y from the origin
 		Claw,            // one of the hidden crane's claws, hanging from the origin, its hook toward +Y
-		CarBody,         // the vanilla freight car without its side stakes (the car mesh's frame)
 		CarStakesRight,  // the four stakes on its +Y side; the origin is at their foot
 		CarStakesLeft,   // and on its -Y side
 		OverBox,         // the freight box without its floor or recessed roof panel: the over-track bases' (both kinds), hoisted through
-		CarFrame,        // the vanilla freight car without its stakes or couplers (the car mesh's frame): the under-track lift's
-		CarCouplerFront, // its coupler at +X, the origin on the pivot it turns and retracts about (car frame X 750, Z 237)
+		CarFrame,        // the vanilla freight car without its stakes, couplers or drawbars (the car mesh's frame)
+		CarWholeCouplerFront, // its coupler at +X with its drawbar, one piece (the car mesh's frame): the side loader's
+		CarWholeCouplerBack,  // and at -X
+		CarDrawbarFront, // the drawbar alone, up to the head's back end (the car mesh's frame): the under-track lift's
+		CarDrawbarBack,
+		CarCouplerFront, // the head alone, at +X, the origin on the pivot it turns and retracts about (car frame X 750, Z 237)
 		CarCouplerBack,  // and at -X (X -750)
+		CarKnuckleFront, // the front coupler's knuckle (the hook that opens), the origin on its pin (car frame X 800, Y 18, Z 237)
+		CarKnuckleBack,  // and the back one's (X -800, Y -18: the back coupler is the front one turned about Z)
 		Count
 	};
 

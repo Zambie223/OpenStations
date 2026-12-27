@@ -4,8 +4,10 @@
 # every 5 s ("[OSClient]", -OpenStationsClientWatch). Through the HTTPS API the server then dumps its status and runs
 # the lights at night with and without power (OpenStations.Dev.Lights), so the client's view shows them turning on and
 # off. Covers: loading a save with our pieces (links resolved again), replication to a remote client, lights.
+# --world=crane|over|under loads OSMPTest_<world> instead (saved by mp_listen_test.ps1 -Mode <world>: a freight and a fluid
+# train at two of those bases each): both trains dock again and the client must see each base's transfer. No lights there.
 #
-# Usage: mp_ds_test.sh windows|linux [--no-testhelper]
+# Usage: mp_ds_test.sh windows|linux [--world=showcase|crane|over|under] [--no-testhelper]
 # Mods on server and client must match: GameCopy's mods that the server doesn't have are moved aside for the test and
 # put back at the end (also after an error: trap). Everything this test adds is removed again: the mod on both sides,
 # the test saves (only files this test added), and the server's and GameCopy's Configs folders are restored.
@@ -14,8 +16,15 @@
 # doubles as TestHelper's join test: a client with it must join a server without it. --no-testhelper skips it (rerun
 # if that join is refused).
 set -u
-TARGET="${1:-windows}"
-USE_TH=1; [ "${2:-}" = "--no-testhelper" ] && USE_TH=0
+TARGET="${1:-windows}"; [ $# -gt 0 ] && shift
+USE_TH=1; WORLD=showcase
+for a in "$@"; do
+  case $a in
+    --no-testhelper) USE_TH=0;;
+    --world=showcase|--world=crane|--world=over|--world=under) WORLD=${a#--world=};;
+    *) echo "!! unknown argument $a"; exit 1;;
+  esac
+done
 TH_ZIP=/m/Satismod/sfmod-fixes/Saved/ArchivedPlugins/TestHelper/TestHelper-0.1.0-dev.7-Windows.zip   # versioned copy: later TestHelper builds don't overwrite it
 TH_SHA256=1f60ce7d7efb8ae0d26c16ed2d85e605481ae70ab2b50e1a671a2aa91fc0d657   # 0.1.0-dev.7
 DS=/m/Satismod/tools/ds.sh
@@ -23,7 +32,7 @@ export DS_DIR="${DS_DIR:-M:/Satismod/PatchCheck/DS-new}"
 # The zips under test: the build output by default, or a pinned copy (OS_ZIP_DIR) that no later build overwrites.
 ARCHIVE="${OS_ZIP_DIR:-/m/Satismod/sfmod-openstations/Saved/ArchivedPlugins/OpenStations}"
 OUT=/m/Satismod/BuildTemp/openstations-tests/mp-ds-$TARGET
-TEST_SAVE=OSMPTest
+TEST_SAVE=OSMPTest; [ $WORLD = showcase ] || TEST_SAVE=OSMPTest_$WORLD
 TEST_SESSION=OpenStationsMPHost          # session name inside the save (its autosaves use it)
 SAVE_SRC=/m/Satismod/BuildTemp/openstations-tests/mp-listen/$TEST_SAVE.sav
 GAMECOPY=/m/Satismod/GameCopy-1.2.5.1
@@ -41,6 +50,8 @@ kill_client() {
 }
 # Call repeatedly: the splash window is replaced by the game window, which opens on-screen again.
 offscreen() { powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ". '$HERE_WIN\\ostest_common.ps1'; Hide-GameWindows '$GAMECOPY_WIN'" >/dev/null 2>&1; }
+# "none", or why a changed server list can be the user's own (Get-RealGameUse in ostest_common.ps1); empty if the check fails.
+real_game_use() { powershell.exe -NoProfile -ExecutionPolicy Bypass -Command ". '$HERE_WIN\\ostest_common.ps1'; Get-RealGameUse ([DateTimeOffset]::FromUnixTimeSeconds($SERVERLIST_TAKEN).LocalDateTime)" 2>/dev/null | tr -d '\r'; }
 # Defined before the trap: the cleanup uses them even after an early exit (set -u).
 SERVER_SAVES="$SAVES/server"
 LINUX_SAVES='$HOME/.config/Epic/FactoryGame/Saved/SaveGames/server'
@@ -48,7 +59,13 @@ server_log() { :; }
 unzip_to() { powershell.exe -NoProfile -Command "Expand-Archive -LiteralPath '$(cygpath -w "$1")' -DestinationPath '$(cygpath -w "$2")'" ; }
 
 if powershell.exe -NoProfile -Command "Get-Process FactoryGameSteam*, FactoryServer*, UnrealEditor* -ErrorAction SilentlyContinue" | grep -q .; then echo "!! a game, server or editor is running; not starting"; exit 1; fi
-[ -f "$SAVE_SRC" ] || { echo "!! $SAVE_SRC missing: run mp_listen_test.ps1 first"; exit 1; }
+# Two processes: only with spare memory (free RAM / commit, GB), and stopped when either stays low (as mp_listen_test.ps1).
+free_gb() { powershell.exe -NoProfile -Command "\$o = Get-CimInstance Win32_OperatingSystem; '{0} {1}' -f [int](\$o.FreePhysicalMemory / 1MB), [int](\$o.FreeVirtualMemory / 1MB)" | tr -d '\r'; }
+read -r RAM COMMIT <<< "$(free_gb)"
+echo "free memory at the start: RAM ${RAM:-0} GB, commit ${COMMIT:-0} GB (want ${OS_START_RAM_GB:-10} / ${OS_START_COMMIT_GB:-14})"
+if [ "${RAM:-0}" -lt "${OS_START_RAM_GB:-10}" ] || [ "${COMMIT:-0}" -lt "${OS_START_COMMIT_GB:-14}" ]; then echo "not enough spare memory; not starting"; exit 4; fi
+[ -f "$SAVE_SRC" ] || { echo "!! $SAVE_SRC missing: run mp_listen_test.ps1 -Mode $WORLD first"; exit 1; }
+echo "world: $WORLD ($TEST_SAVE.sav, $(stat -c '%s B, saved %y' "$SAVE_SRC" | cut -c1-40))"
 mkdir -p "$OUT"
 if [ "$TARGET" = linux ]; then
   SERVER_ROOT=/m/Satismod/PatchCheck/DS-new-linux; SERVER_ZIP=$ARCHIVE/OpenStations-LinuxServer.zip
@@ -70,8 +87,10 @@ CLIENT_MODS_BEFORE="$(ls "$GAMECOPY/FactoryGame/Mods" | tr '\n' ' ')"
 [ -e "$PARK" ] && { echo "!! $PARK exists: mods parked by an earlier run were not put back; restore them first"; exit 1; }
 
 # Restore everything on any exit.
+MEMWATCH=""
 cleanup() {
   set +e
+  [ -n "$MEMWATCH" ] && kill "$MEMWATCH" 2>/dev/null
   echo "== stopping"
   bash "$DS" stop >/dev/null 2>&1
   [ "$TARGET" = linux ] && wsl_run "pkill -f 'FactoryServer-Linu[x]'" >/dev/null
@@ -82,6 +101,8 @@ cleanup() {
       echo "!! the client is still running: server list NOT checked; compare $SERVERLIST with $SERVERLIST_ASIDE"
     elif cmp -s "$SERVERLIST_ASIDE" "$SERVERLIST"; then
       rm -f "$SERVERLIST_ASIDE"; echo "server list unchanged"
+    elif REAL=$(real_game_use); [ "$REAL" != none ]; then
+      echo "!! SERVER LIST LEFT ALONE: it changed, but ${REAL:-the check for the real game failed}, so the change may be the user's own (copy from before the test: $SERVERLIST_ASIDE)"
     elif cp "$SERVERLIST_ASIDE" "$SERVERLIST" && cmp -s "$SERVERLIST_ASIDE" "$SERVERLIST"; then
       echo "SERVER LIST RESTORED: the client changed it; put back byte-identical (copy kept: $SERVERLIST_ASIDE)"
     else
@@ -126,7 +147,7 @@ cleanup() {
 # aside here, put back byte for byte by the cleanup once the client has exited.
 SERVERLIST="$(cygpath -u "$LOCALAPPDATA")/FactoryGame/Saved/SaveGames/ServerManager_V2.sav"
 [ -f "$SERVERLIST" ] || SERVERLIST="$(find "$(dirname "$SERVERLIST")" -name ServerManager_V2.sav -print -quit 2>/dev/null)"
-SERVERLIST_ASIDE=""
+SERVERLIST_ASIDE=""; SERVERLIST_TAKEN=$(date +%s)
 if [ -n "$SERVERLIST" ] && [ -f "$SERVERLIST" ]; then
   SERVERLIST_ASIDE="/m/Satismod/BuildTemp/openstations-tests/serverlist-aside/ServerManager_V2.sav.$(date +%Y%m%d-%H%M%S)"
   { mkdir -p "$(dirname "$SERVERLIST_ASIDE")" && cp -p "$SERVERLIST" "$SERVERLIST_ASIDE" && cmp -s "$SERVERLIST" "$SERVERLIST_ASIDE"; } ||
@@ -138,6 +159,11 @@ fi
 LINUX_ENGINE_INI=/m/Satismod/PatchCheck/DS-new-linux/FactoryGame/Saved/Config/LinuxServer/Engine.ini
 rm -f "$OUT/Engine.ini.linux.bak"
 trap cleanup EXIT
+trap 'echo "!! MEMORY LOW: stopping the client and the server"; exit 5' USR1
+( low=0; while sleep 15; do read -r ram commit <<< "$(free_gb)"; [ -n "${commit:-}" ] || continue
+    if [ "$ram" -lt 1 ] || [ "$commit" -lt 2 ]; then low=$((low+1)); else low=0; fi
+    [ $low -ge 3 ] && { kill -USR1 $$; break; }; done ) &
+MEMWATCH=$!
 
 if [ "$TARGET" = linux ] && [ -f "$LINUX_ENGINE_INI" ]; then cp -p "$LINUX_ENGINE_INI" "$OUT/Engine.ini.linux.bak"; fi
 # Configs: SML rewrites them on load.
@@ -205,22 +231,48 @@ for k in $(seq 1 6); do offscreen; sleep 10; done   # the pawn spawns and the wo
 
 echo "== server status after load"
 cmd "OpenStations.Dev.Status" > /dev/null
+if [ $WORLD = showcase ]; then   # lights are compared on the showcase's gantries and spans only
 cmd "OpenStations.Dev.Lights 1 1"                    # night, powered (no-power cheat): every gantry and span lit
 for k in 1 2; do offscreen; sleep 10; done
 cmd "OpenStations.Dev.Lights 1 0"                    # night, unpowered (the save has no power): all off
 for k in 1 2; do offscreen; sleep 10; done
 cmd "OpenStations.Dev.Lights 0 0"                    # noon, cheat off again
 for k in 1 2; do offscreen; sleep 10; done
+fi
+# The save's trains dock again, one after the other, on the server: the client logs every loader and transfer it sees ([OSClient] SLIDE/TRANSFER).
+cmd "OpenStations.Dev.Train"
+for k in $(seq 1 60); do offscreen; sleep 4; server_log | grep -aq 'TRAIN AGAIN \(DONE\|FAIL\)' && break; done
+sleep 6                                              # the client's own end of the transfer
 cmd "OpenStations.Dev.Dismantle"                     # the dismantle hook on the server (Linux's interface slot runs a clone of the body)
 
 echo "== server: links after load, LIGHTS, errors"
 server_log | grep -a 'LIGHTS server\|Station lights:\|nothing to attach to\|LogOpenStations: \(Error\|Warning\)\|Fatal error\|Assertion failed\|Unhandled Exception' | sed 's/^\[[^]]*\]\[[^]]*\]//' | cut -c1-400 | head -60
 echo "== server: DISMANTLE (uncapped: one line per platform, plus the hook's resolve and proof lines)"
 server_log | grep -a 'DISMANTLE\|Dismantle hook\|GetChildDismantleActors_Implementation\. This adjustment' | sed 's/^\[[^]]*\]\[[^]]*\]//' | cut -c1-400
+echo "== server: the train"
+server_log | grep -a '\[Dev\] \(TRAIN\|DOCK\) ' | sed 's/^\[[^]]*\]\[[^]]*\]//' | cut -c1-260 | awk '!s[$0]++' | head -40
 echo "== client: join and every [OSClient] view change"
-grep -a '\[OSClient\]\|Welcomed by server\|NMT_Failure\|Runtime slice: \|Fatal error\|Assertion failed\|Unhandled Exception\|LogOpenStations: \(Error\|Warning\)' "$CLIENT_LOG" | sed 's/^\[[^]]*\]\[[^]]*\]//' | cut -c1-400 | tail -40
+grep -a '\[OSClient\]\|Welcomed by server\|NMT_Failure\|Runtime slice: \|Fatal error\|Assertion failed\|Unhandled Exception\|LogOpenStations: \(Error\|Warning\)' "$CLIENT_LOG" | sed 's/^\[[^]]*\]\[[^]]*\]//' | cut -c1-400 | tail -80
 echo "== TestHelper join test (client has it: $USE_TH): focus lines, then any missing-mod / failure-message lines (both logs)"
 grep -a 'TESTHELPER focus' "$CLIENT_LOG" | sed 's/^\[[^]]*\]\[[^]]*\]//' | cut -c1-300 | head -10
 { grep -a -i 'missing mod\|CloseWithFailureMessage' "$CLIENT_LOG"; server_log | grep -a -i 'missing mod\|CloseWithFailureMessage'; } | sed 's/^\[[^]]*\]\[[^]]*\]//' | cut -c1-300 | head -10
+# The verdict: the train ran on the server, the client saw its transfers, nobody crashed.
+BAD=0
+server_log | grep -aq 'TRAIN AGAIN DONE' || { echo "RESULT FAIL: the train never finished on the server"; BAD=1; }
+server_log | grep -a '\[Dev\] TRAIN .* FAIL' && BAD=1
+grep -aq '\[OSClient\] TRANSFER .* starts' "$CLIENT_LOG" || { echo "RESULT FAIL: the client saw no transfer"; BAD=1; }
+# Every transfer the client saw start must have ended there, after one whole loader cycle (the crane has none) that ended where
+# the server's did. The film worlds: both trains, two bases each, all with that world's loader.
+STARTS=$(grep -ac '\[OSClient\] TRANSFER .* starts' "$CLIENT_LOG"); ENDS=$(grep -ac '\[OSClient\] TRANSFER .* ends (' "$CLIENT_LOG")
+[ "$STARTS" = "$ENDS" ] || { echo "RESULT FAIL: the client saw $STARTS transfers start and $ENDS end"; BAD=1; }
+ODD=$(grep -a '\[OSClient\] TRANSFER .* ends (' "$CLIENT_LOG" | grep -avE 'ends \((side|over|under)\) \| loader: 1 cycle\(s\),.* end mismatches 0, cut short 0|ends \(crane\) \| loader: 0 cycle\(s\),.* end mismatches 0, cut short 0')
+[ -z "$ODD" ] || { echo "RESULT FAIL: transfers that went wrong on the client:"; echo "$ODD" | cut -c1-300; BAD=1; }
+if [ $WORLD != showcase ]; then
+  SEEN=$(grep -ac "\[OSClient\] TRANSFER .* ends ($WORLD)" "$CLIENT_LOG")
+  [ "$SEEN" = 4 ] || { echo "RESULT FAIL: the client saw $SEEN of 4 $WORLD transfers"; BAD=1; }
+fi
+echo "client transfers: $STARTS started, $ENDS ended"
+{ server_log; cat "$CLIENT_LOG"; } | grep -aq 'Fatal error\|Assertion failed\|Unhandled Exception' && { echo "RESULT FAIL: a crash (see the logs)"; BAD=1; }
+[ $BAD = 0 ] && echo "RESULT PASS"
 echo "== done"
-exit 0
+exit $((BAD * 6))

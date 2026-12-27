@@ -22,6 +22,7 @@
 
 #include "OpenStationsLog.h"
 #include "OSCargoSlideShared.h"
+#include "OSLoaderSounds.h"
 #include "OSRuntimeSlice.h"
 
 #include "Buildables/FGBuildableTrainPlatformCargo.h"
@@ -373,6 +374,71 @@ void UOSCargoSlideComponent::AnimateOver(double Seconds, bool bOut)
 	const FQuat Rotation = OnCar.GetRotation();
 	Box->SetWorldTransform(FTransform(Rotation, Centre - Rotation.RotateVector(Scale * Origin), Scale));
 	LoaderSetHidden(Box, false);
+}
+
+void UOSCargoSlideComponent::AddOverCues(const FOverPose& Before, TArray<FCue>& Out)
+{
+	using OpenStations::LoaderSounds::ECue;
+	const auto Add = [&Out](ECue Cue, float Seconds) { Out.Emplace(static_cast<uint8>(Cue), Seconds); };
+	const auto Rose = [](double Old, double New, double Level) { return Old <= Level && New > Level; };
+	const auto Fell = [](double Old, double New, double Level) { return Old >= Level && New < Level; };
+	const FOverPose& Now = OverPose;
+	// The hatch: the hooks let go, the leaves clap shut once (they sway across shut after it), driven up beside the box
+	// and back, and the hooks catch at the end.
+	if (Rose(Before.Hooks, Now.Hooks, 0.0))
+	{
+		Add(ECue::HatchOpen, 0.0f);
+	}
+	if (Now.Fall <= 0.0)
+	{
+		bOverClapped = false;
+	}
+	else if (!bOverClapped && Before.Fall < 89.0 && Now.Fall >= 89.0)
+	{
+		bOverClapped = true;
+		Add(ECue::EndStop, 0.0f);
+	}
+	if (Rose(Before.Slide, Now.Slide, 0.0))
+	{
+		Add(ECue::TraverseIn, static_cast<float>(SlideSeconds));
+	}
+	if (Before.Slide > Now.Slide && Before.Slide >= HalfLeaf - 0.5 && Now.Slide < HalfLeaf - 0.5)
+	{
+		Add(ECue::TraverseOut, 1.4f);
+	}
+	if (Fell(Before.Hooks, Now.Hooks, 1.0))
+	{
+		Add(ECue::HatchClose, 0.0f);
+	}
+	// The spreader: over to the car and back, the claws, the load lifted off the car or set down on it, up into the box.
+	if (Rose(Before.Travel, Now.Travel, 0.0))
+	{
+		Add(ECue::TraverseOut, 0.6f);
+	}
+	if (Fell(Before.Travel, Now.Travel, 1.0))
+	{
+		Add(ECue::TraverseIn, 0.7f);
+	}
+	if (Rose(Before.Grip, Now.Grip, 0.0))
+	{
+		Add(ECue::Grip, 0.0f);
+	}
+	if (Fell(Before.Grip, Now.Grip, 1.0))
+	{
+		Add(ECue::Release, 0.0f);
+	}
+	if (Now.bCarried && Rose(Before.Height, Now.Height, 0.5))
+	{
+		Add(ECue::Pickup, 0.0f);
+	}
+	if (Before.bCarried && Fell(Before.Height, Now.Height, 0.5))
+	{
+		Add(ECue::SetDown, 0.0f);
+	}
+	if (Rose(Before.Height, Now.Height, OverStow - 0.5))
+	{
+		Add(ECue::EndStop, 0.0f);
+	}
 }
 
 void UOSCargoSlideComponent::ApplyOverPose(const FOverPose& NewPose)

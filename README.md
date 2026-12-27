@@ -2,7 +2,7 @@
 
 Modular, compact train stations for Satisfactory. Build one-sided station, freight, fluid and empty platform bases that sit back to back on tracks 8 m apart, then add gantries (halves of the game's own station, freight and fluid gantries), walkways and middle spans on top. Open source (GPL-3.0), so anyone can fix it or build on it.
 
-**Status: pre-release (0.1.2).** Built for game version 1.2.5.1 (build 520140) with SML 3.12.1. Tested in automated runs: single player, a listen server with a second player, and Windows and Linux dedicated servers with a player joined (building, loading a save, lights), plus a train docking at loading-only and unloading-only freight and fluid bases and moving cargo in and out. So far tested in single player only: the over-track and under-track bases, conveyor lifts on ports facing up or down, and the closed join between back-to-back Station Gantries. Not yet played by hand in a long-running save: **back up your save before trying it**, and see [Known issues](#known-issues). As with any mod, removing it later removes everything built with it, stations included.
+**Status: pre-release (0.1.3).** Built for game version 1.2.5.1 (build 520140) with SML 3.12.1. Tested in automated runs: single player, a listen server with a second player (every loader and the crane moving cargo), and Windows and Linux dedicated servers with a player joined (building, loading a save, lights, every loader and the crane moving cargo), plus trains docking at loading-only and unloading-only freight and fluid bases, a self-driving one included. So far tested in single player only: conveyor lifts on ports facing up or down and the closed join between back-to-back Station Gantries. Not yet played by hand in a long-running save: **back up your save before trying it**, and see [Known issues](#known-issues). As with any mod, removing it later removes everything built with it, stations included.
 
 ## Pieces
 
@@ -32,7 +32,7 @@ Picking a base from the menu always starts with 2 inputs and 2 outputs. Sampling
 | Piece | Snaps onto | Cost |
 |---|---|---|
 | Station Gantry, Freight Gantry, Fluid Gantry | a base | 6 Steel Beam, 6 Steel Pipe |
-| Gantry Walkway | a gantry (the catwalk on its tower; a narrower one beside the crane on crane gantries; on freight and fluid bases a ladder runs up the back of the base to it) | 4 Iron Plate, 4 Iron Rod |
+| Gantry Walkway | a gantry (the catwalk on its tower; a narrower one beside the crane on crane gantries; on freight and fluid bases a ladder runs up the back of the base to it, on crane gantries one at each end) | 4 Iron Plate, 4 Iron Rod |
 | Middle Span (one per style) | a gantry's tip, over the next track | 4 Steel Beam, 4 Steel Pipe |
 
 The three gantry styles are the gantries of the game's Train Station, Freight Platform and Fluid Freight Platform, each cut in half: one tower on the base's deck and the beam reaching over the track to the middle between two tracks. A gantry closes its beam end by itself wherever nothing continues it.
@@ -50,7 +50,7 @@ The three gantry styles are the gantries of the game's Train Station, Freight Pl
 These bases are one foundation (8 m) wide and take no gantry, so they can stand side by side at the 8 m track pitch. Over-track and under-track bases can stand next to each other too.
 
 - **Over track:** the box stands on a frame over the track. When a freight car docks, a hatch under the box drops open, a spreader comes down on cables, lifts the container up into the box (or sets it down on the car), and the hatch closes again. Fluid cars work the same way with their tank.
-- **Under track:** the car is lowered into a concrete pit. Its couplers unlatch, a lift takes the car and its stretch of track down, covers roll shut over the pit while the container is taken off (or put on), then the car comes back up and couples again.
+- **Under track:** the car is lowered into a concrete pit. A small mast comes up beside each coupling and pulls its lock pin, the coupler opens and folds down as a lift takes the car and its stretch of track into the pit, and covers roll shut while the container is taken off (or put on). Then the car comes back up and couples again.
 - **Side ports:** the (Over, Side) and (Under, Side) versions have their ports on one side at the base's edge instead of on top or underneath, so they are only usable at the end of a row or next to a gap.
 
 As with the side loader and the crane, it's only what you see: transfer times and amounts are the game's own.
@@ -85,11 +85,8 @@ Open Stations isn't on the Satisfactory Mod Repository yet, so the Satisfactory 
 
 ## Known issues
 
-- The Station Gantry's tower has rough edges where its catwalk was cut off.
-- A small step where a station's deck meets a freight or fluid platform's deck.
-- The side loader has no sounds yet.
-- The wide catwalk on freight and fluid bases still has its short ladder down to the container box's roof, which leads nowhere; use the ladder up the back of the base.
-- The cargo animations (side loader and crane) haven't been checked from a second player's view yet.
+- The loaders use the game's truck station sounds. The side loader on fluid bases and the under-track loader have changed since their sounds were last checked by ear, so their timing may be a little off.
+- With a Station Gantry on a freight or fluid base, the gantry's tower head hangs about 1.5 m over part of the walkway. Walk around it on the track side.
 
 ## Building from source
 

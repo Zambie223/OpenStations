@@ -355,9 +355,9 @@ def verify_base_slots():
             else:
                 check(pit_floor is None, f"Build_OS_{piece} has a pit floor but no pit")
         # Port housings (vanilla factory port meshes by reference, no collision): every port of the vertical bases, the
-        # Below bases' and the Up bases' middle two; none on the others, and no hole frames left from dev91.
+        # Below bases' and the Up bases' middle two (all four for pipes); none on the others, and no hole frames left from dev91.
         holes = spec.port_frames(*cargo) if cargo else []
-        for hole_name, mesh_path, location, rotation in holes:
+        for hole_name, mesh_path, location, rotation, scale in holes:
             _, hole = spec.find_subobject(blueprint, hole_name) if blueprint else (None, None)
             check(hole is not None, f"Build_OS_{piece} lacks {hole_name}")
             if hole is None:
@@ -367,13 +367,28 @@ def verify_base_slots():
             loc = hole.get_editor_property("relative_location")
             rot = hole.get_editor_property("relative_rotation")
             check(near(loc.x, location[0]) and near(loc.y, location[1]) and near(loc.z, location[2]), f"Build_OS_{piece}.{hole_name} location {loc}")
+            size = hole.get_editor_property("relative_scale3d")
+            check(near(size.x, scale[0], 0.001) and near(size.y, scale[1], 0.001) and near(size.z, scale[2], 0.001), f"Build_OS_{piece}.{hole_name} scale {size}")
             check(all(near((getattr(rot, a) - rotation[a] + 540.0) % 360.0 - 180.0, 0.0) for a in ("roll", "pitch", "yaw")), f"Build_OS_{piece}.{hole_name} rotation {rot}")
             check(hole.get_collision_enabled() == unreal.CollisionEnabled.NO_COLLISION, f"Build_OS_{piece}.{hole_name} collides")
         if blueprint:
             names = {h[0] for h in holes}
-            for stray_name in [f"PortHole{i}" for i in range(4)] + [f"PortMouth{i}" for i in range(4) if f"PortMouth{i}" not in names]:
+            for stray_name in [f"PortHole{i}" for i in range(4)] + [f"{kind}{i}" for kind in ("PortMouth", "PortBack") for i in range(4) if f"{kind}{i}" not in names]:
                 _, stray = spec.find_subobject(blueprint, stray_name)
                 check(stray is None, f"Build_OS_{piece} has a stale {stray_name}")
+            # The solid boxes in the pipe rings on ports facing up, and nowhere else.
+            solids = {name: (centre, extent) for name, centre, extent in (spec.port_solids(*cargo) if cargo else [])}
+            for solid_name in [f"PortSolid{i}" for i in range(4)]:
+                _, solid = spec.find_subobject(blueprint, solid_name)
+                if solid_name not in solids:
+                    check(solid is None, f"Build_OS_{piece} has a stale {solid_name}")
+                    continue
+                check(solid is not None, f"Build_OS_{piece} lacks {solid_name}")
+                if solid is not None:
+                    at, size = solid.get_editor_property("relative_location"), solid.get_editor_property("box_extent")
+                    centre, extent = solids[solid_name]
+                    check(near(at.x, centre[0]) and near(at.y, centre[1]) and near(at.z, centre[2]) and near(size.x, extent[0]) and near(size.z, extent[2])
+                          and solid.get_collision_enabled() != unreal.CollisionEnabled.NO_COLLISION, f"Build_OS_{piece}.{solid_name} at {at}, extent {size}")
 
 
 def verify_placeholder_meshes():

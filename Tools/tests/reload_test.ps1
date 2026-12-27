@@ -5,19 +5,23 @@
 # Phase 2: the kept save is loaded (-OpenStationsDevReloadCheck): every vertical belt port must have exactly one hole
 #   (kept, or made on load for the stripped base) and every connected lift must still be snapped to its port's hole.
 # Then the lift counts are compared with phase 1's: "RELOAD ROUND TRIP PASS/FAIL".
-#   powershell -NoProfile -ExecutionPolicy Bypass -File reload_test.ps1 [-Zip <path>]
+# -ZipBefore <path>: phase 1 runs with that (older, dev) build instead: a save from an older version, loaded by this one.
+#   powershell -NoProfile -ExecutionPolicy Bypass -File reload_test.ps1 [-Zip <path>] [-ZipBefore <path>]
 param(
   [string]$Zip = 'M:\Satismod\sfmod-openstations\Saved\ArchivedPlugins\OpenStations\OpenStations-Windows.zip',
+  [string]$ZipBefore = '',
   [string]$OutDir = 'M:\Satismod\BuildTemp\openstations-tests\reload'
 )
+if (-not $ZipBefore) { $ZipBefore = $Zip }
+if (-not (Test-Path $ZipBefore)) { "zip missing: $ZipBefore"; exit 1 }
 $Session = 'OpenStationsReload'
 $SaveName = "${Session}_hookup"
 $One = "$OutDir\phase1"
 $Two = "$OutDir\phase2"
 foreach ($d in $One, $Two) { New-Item -ItemType Directory -Force $d | Out-Null; Remove-Item "$d\*.sav" -Force -ErrorAction SilentlyContinue }
 
-"=== phase 1: hookup, strip one base, save"
-& "$PSScriptRoot\showcase_test.ps1" -Zip $Zip -WaitSeconds 1500 -OutDir $One -Session $Session -ResX 1280 -ResY 720 `
+"=== phase 1: hookup, strip one base, save ($ZipBefore)"
+& "$PSScriptRoot\showcase_test.ps1" -Zip $ZipBefore -WaitSeconds 1500 -OutDir $One -Session $Session -ResX 1280 -ResY 720 `
   -GameFlags @('-OpenStationsDevPortHookup', '-OpenStationsReloadPrep', "-OpenStationsShowcaseSave=$SaveName") `
   -DonePattern 'OPENSTATIONS HOOKUP DONE' -KeepSave $SaveName
 $code1 = $LASTEXITCODE

@@ -98,12 +98,26 @@ public:
 	/** Dev builds: what this slide draws right now (moving box, car copy body; 1 = drawn) and whether it is cycling, for
 	 * the per-frame docking log. */
 	FString DevVisualState() const;
+#if OPENSTATIONS_DEV_COMMANDS
+	/** The loader's drawn parts whose bounds reach into Lane (base frame), one line each: at rest none may stand where a
+	 * train drives (the under-track masts did, dev164, with every other check passing). */
+	TArray<FString> DevPartsIn(const FBox& Lane) const;
+	/** The check's own check: how many parts it finds with an under-track lift's masts raised (put back after); -1 if this
+	 * base has none or is moving. */
+	int32 DevRaisedMastPartsIn(const FBox& Lane);
+	bool DevHasLoader() const { return HasLoader(); }
+	/** Loader parts whose paint (custom primitive data) differs from the base's own box; OutFirst: that box's paint, for
+	 * telling whether painting the base changed anything. -1 without a loader. */
+	int32 DevPaintMismatches(TArray<float>& OutPaint, int32& OutParts) const;
+#endif
 
 private:
 	void StartCycle(AFGFreightWagon* Wagon, uint8 Status);
 	void StopCycle(const TCHAR* Why);
 	/** A transfer that ends this close to its full time ran its course (our clock isn't vanilla's, least of all on clients). */
 	double EndSlack() const { return FMath::Min(1.5, Duration / 4.0); }
+	/** Advances DecisionClock by this tick's share of the server's game time (on the server: DeltaTime). */
+	void AdvanceDecisionClock(float DeltaTime);
 	/** Copies the container's look (mesh, materials, paint) onto the slide box; false if there is nothing to show. From the
 	 * car, or (bNew) from the base, for a container the car doesn't have yet. */
 	bool PrepareBox(bool bNew);
@@ -142,6 +156,8 @@ private:
 	void StepRetreat(double DeltaSeconds);
 	/** Dresses the car's copy for this car; PlaceCarCopy swaps them. */
 	void PrepareCarCopy(AFGFreightWagon* Wagon);
+	/** Reads where the car's animation holds its couplers, for its copy; only while the car itself shows. */
+	void MeasureCouplers();
 	void HideCarCopy();
 	/** Puts the car's copy where the car is, its station-side stakes this far down; the car itself shows while they're up. */
 	void PlaceCarCopy(double StakesDown);
@@ -162,6 +178,16 @@ private:
 	uint8 CycleStatus = 0;
 	bool bCycling = false;
 	double Elapsed = 0.0;
+	/**
+	 * The same cycle clock in the server's game time, for deciding when a cycle ended early or another one began: a
+	 * client's own clock can run ahead of a slow server's (a busy server, or one whose game time runs slow), and then
+	 * started a phantom second cycle just before the real end arrived (dev152 MP films). Elapsed stays for the motion,
+	 * which must be smooth. On the server both are the same.
+	 */
+	double DecisionClock = 0.0;
+	/** The last server time read (AGameStateBase::ReplicatedWorldTimeSecondsDouble) and when, in local world time, it last moved. */
+	double LastServerTime = -1.0;
+	double LastServerTimeMoved = 0.0;
 	double Duration = 0.0;
 	double SlideTime = 0.0;
 	bool bSlideIn = false;
@@ -200,6 +226,10 @@ private:
 	double CargoHalfWidth = 210.0;
 	/** The arms' distance from the middle (EnsureLoader: by the box, freight or tank). */
 	double ArmX = 555.0;
+	/** A fluid base's loader (EnsureLoader): its claws hook under the tank's strap lugs instead of the freight clamps. */
+	bool bTankLoader = false;
+	/** The tank claws' height scale: long enough for the lip to come under the lugs (PrepareBox, from the car's tank). */
+	double TankClawScaleZ = 1.3;
 	/** How far along the track (base X) the docked car's container sits from the base's middle: trains don't stop exactly
 	 * centred (vanilla keeps the same in AFGBuildableRailroadStation::mDockedPositionOffset for its crane). The arms reach
 	 * out there and carry the container sideways to the middle before pulling it in. */
@@ -212,6 +242,10 @@ private:
 	TObjectPtr<UStaticMeshComponent> CarBody;
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<UStaticMeshComponent>> CarStakes;
+	/** Its couplers (front, back), and how far the car's animation has each from the mesh's resting pose (car frame). */
+	UPROPERTY(Transient)
+	TArray<TObjectPtr<UStaticMeshComponent>> CarCouplers;
+	FTransform CouplerSlack[2] = { FTransform::Identity, FTransform::Identity };
 	int32 StationSide = 0;
 	/** The cycle's car (its own mesh), which we hide and show, and its bHiddenInGame before. */
 	TWeakObjectPtr<USkeletalMeshComponent> HiddenCar;
@@ -287,15 +321,24 @@ private:
 	/** Where the lift's parts are. */
 	struct FUnderPose
 	{
-		/** The car's couplers: how far their heads are knocked aside and dropped (degrees), and pulled back (0..1). */
-		double Swing = 0.0;
-		double Droop = 0.0;
+		/** The pit-end pin pullers: the mast up out of the end wall (0 sunk under the rails .. 1 up), the boom swung in over
+		 * the coupling (0 parked upright .. 1 flat over the pin) and its hook lowered (0 .. 1 on the pin's eye). */
+		double Post = 0.0;
+		double Boom = 0.0;
+		double Hook = 0.0;
+		/** The car's couplers: lock pins pulled (0..1), knuckles open (0..1), pulled back (0..1), folded down (degrees). */
+		double Pin = 0.0;
+		double Knuckle = 0.0;
 		double Retract = 0.0;
+		double Droop = 0.0;
 		/** How far the lift is down (cm), the roller covers (0 rolled up .. 1 shut), and whether the load is on the car. */
 		double Depth = 0.0;
 		double Covers = 0.0;
 		bool bLoaded = false;
-		bool IsHome() const { return Swing <= 0.0 && Droop <= 0.0 && Retract <= 0.0 && Depth <= 0.0 && Covers <= 0.0; }
+		bool IsHome() const
+		{
+			return Post <= 0.0 && Boom <= 0.0 && Hook <= 0.0 && Pin <= 0.0 && Knuckle <= 0.0 && Retract <= 0.0 && Droop <= 0.0 && Depth <= 0.0 && Covers <= 0.0;
+		}
 	};
 	static double UnderHalfSeconds();
 	static constexpr double UnderShare = 0.5;
@@ -309,10 +352,28 @@ private:
 	void AnimateUnder(double Seconds, bool bOut);
 	void ApplyUnderPose(const FUnderPose& NewPose);
 	void StepUnderRetreat(double DeltaSeconds);
-	/** The car's copy (frame, stakes, couplers) where the car is, this far down; the car itself shows at home. */
+	/** The car's copy (frame, stakes, couplers, knuckles) where the car is, this far down; the car itself shows at home. */
 	void PlaceUnderCar();
+	/** The coupler at this end of the car (+1 front, -1 back) in the car's frame, as pulled back and folded now. */
+	FTransform CouplerFrame(double Side) const;
+	/** The coupler's slack (CouplerSlack) at this point of the cycle, in the car's frame. */
+	FTransform CouplerSlackNow(double Side) const;
+	/** The pit-end pin pullers and the couplers' lock pins, as the lift's beam instances (base frame). */
+	void AddUnderPullers(const UStaticMesh* Beam, TArray<FTransform>& Parts) const;
 	/** Moves the base's own track's instances this far down (0: back where they were). */
 	void SetUnderTrackDepth(double Depth);
+
+	/** A sound for this step: the cue (OpenStations::LoaderSounds::ECue) and how long its motion lasts (s, 0: unknown). */
+	using FCue = TPair<uint8, float>;
+	/** The loader's sounds for one step (Step, StepRetreat): the edges between the poses before it and now. */
+	void PlayCues(const FLoaderPose& Before, const FOverPose& OverBefore, const FUnderPose& UnderBefore);
+	void AddSideCues(const FLoaderPose& Before, TArray<FCue>& Out) const;
+	void AddOverCues(const FOverPose& Before, TArray<FCue>& Out);
+	void AddUnderCues(const FUnderPose& Before, TArray<FCue>& Out) const;
+	/** False until the cycle's first step: a pose jump (a player arriving mid-transfer) plays nothing. */
+	bool bCuesPrimed = false;
+	/** The over-track hatch's clap played this opening (the leaves sway across shut after it). */
+	bool bOverClapped = false;
 
 	/** The lift's beams (drums, rams), the covers' planks, the deck, and the pit's concrete (walls, floor). */
 	UPROPERTY(Transient)
@@ -325,7 +386,7 @@ private:
 	TObjectPtr<UInstancedStaticMeshComponent> UnderWalls;
 	UPROPERTY(Transient)
 	TObjectPtr<UInstancedStaticMeshComponent> UnderFloor;
-	/** The car's copy: frame, stakes (+Y, -Y), couplers (+X, -X). */
+	/** The car's copy: frame, stakes (+Y, -Y), then by end (+X, -X): coupler heads, their caps, knuckles, drawbars. */
 	UPROPERTY(Transient)
 	TArray<TObjectPtr<UStaticMeshComponent>> UnderCar;
 	FUnderPose UnderPose;

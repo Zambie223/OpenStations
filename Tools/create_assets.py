@@ -108,6 +108,18 @@ PORT_HOUSINGS = {"Freight": ("/Game/FactoryGame/Buildable/Factory/FactoryInputs/
 PORT_MOUTH = {"Freight": 38.0, "Fluid": 53.0}
 PIT_FLOOR_Z, PIT_FLOOR_THICK = -1000.0, 100.0        # OSCargoSlideUnder.cpp PitFloorZ, FloorThick       # the mouth's distance in front of the origin plane (local +Y)
 PORT_OPENING_Z = {"Freight": 168.5, "Fluid": 0.0}   # the opening's middle over the origin (local Z)
+# The over-track fluid base's rings stand this much further out than the roof plate: its ribs reach 19 cm over the plate and
+# covered the ring's dark disc (at the origin plane), so the roof showed inside the ring. The ports stay where they are.
+OVER_RING_LIFT = 22.0
+# Side belt ports of the over/under-track bases: only the housing's bumper reaches PORT_MOUTH; its frame ends 5 cm in front of
+# the origin plane. With that plane at VERTICAL_SIDE_PORT_Y (to dev178) the under-track frames sat almost flush in the pit's wall
+# and the over-track belts ended well short of the frame. Here the origin plane is 3 cm behind the port, so the frame stands
+# around the belt's end (the ports stay: belts are built on them); the bumper reaches Y 458 at most, inside a neighbouring
+# base's pit wall (420..460). The wall behind crosses the housing in front of its own dark back, so a cut of that back alone
+# (OSRuntimeSlice.cpp, PortBackRecipe) closes the opening just in front of the wall: the pit's outer face (Y 380), or the
+# container box's side behind the ports (Y 304 at most; the housing's back end, solid all round, is at 287).
+SIDE_BELT_HOUSING_BEHIND_PORT = 3.0
+SIDE_BELT_BACK_Y = {"Over": 307.0, "Under": 382.0}
 BELT_DROP = 35.0                                    # a sideways belt's connection under the opening's middle
 # The frame (spike: whole vanilla beams by reference, SM_Beam_01 = 1 m square): posts at the corners of the 8 m x 16 m
 # footprint, beams along the track on top (over) or at the pit's rim (under). 60 cm thick (VERTICAL_BEAM_SCALE), so the
@@ -171,18 +183,18 @@ def rotator_from_yz(y_axis, z_axis):
 
 
 def port_frames(kind, layout, direction):
-    """[(component name, mesh path, location, rotation keywords)] of a base's port housings (PORT_HOUSINGS): every port
+    """[(component name, mesh path, location, rotation keywords, scale)] of a base's port housings (PORT_HOUSINGS): every port
     of the vertical bases (origin plane on the surface, the port at the mouth); on the shipped Below and Up bases the
     ports stay where v0.1.0 put them (belts already built on them) and the housing is fitted behind them: Below, hanging
     under the deck (its back 38 cm into it); Up, under the two middle ports, its back in the raised block (the outer two
-    keep their housing posts)."""
+    stand on housing posts: pipe ports with their ring on top, belt ports with their floor hole only)."""
     if direction not in VERTICAL_DIRECTIONS and direction not in ("Below", "Up"):
         return []
     out = []
     for index in range(4):
         (x, y, z), _ = port_placement(direction, index, kind)
-        if direction == "Up" and abs(x) >= 575.0:
-            continue
+        if direction == "Up" and abs(x) >= 575.0 and kind == "Freight":
+            continue   # their floor holes (AOSPortHole) are the look; a pipe port has none, so it gets its ring (to dev170: a bare post)
         if direction.endswith("Side"):
             facing, up = (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)
         elif direction in ("Over", "Up"):
@@ -192,11 +204,34 @@ def port_frames(kind, layout, direction):
         right = (facing[1] * up[2] - facing[2] * up[1], facing[2] * up[0] - facing[0] * up[2], facing[0] * up[1] - facing[1] * up[0])
         # The port in the housing's frame: at the mouth, in the opening (a sideways belt 35 cm under its middle).
         local = (0.0, PORT_MOUTH[kind], PORT_OPENING_Z[kind] - (BELT_DROP if kind == "Freight" and direction.endswith("Side") else 0.0))
+        if kind == "Freight" and direction.endswith("Side"):
+            local = (local[0], SIDE_BELT_HOUSING_BEHIND_PORT, local[2])
+        if kind == "Fluid" and direction == "Over":
+            local = (local[0], local[1] - OVER_RING_LIFT, local[2])
         offset = [local[0] * right[i] + local[1] * facing[i] + local[2] * up[i] for i in range(3)]
         mesh = PORT_HOUSINGS[kind][0 if CARGO_LAYOUTS[layout][index] else 1]
         out.append((f"PortMouth{index}", mesh,
-                    (round(x - offset[0], 3), round(y - offset[1], 3), round(z - offset[2], 3)), rotator_from_yz(facing, up)))
+                    (round(x - offset[0], 3), round(y - offset[1], 3), round(z - offset[2], 3)), rotator_from_yz(facing, up), (1.0, 1.0, 1.0)))
+        if kind == "Freight" and direction.endswith("Side"):
+            out.append((f"PortBack{index}", f"{MESH_DIR}/SM_OS_PortBack", (round(x - offset[0], 3), SIDE_BELT_BACK_Y[vertical_level(direction)], round(z - offset[2], 3)),
+                        rotator_from_yz(facing, up), (1.0, 1.0, 1.0)))
     return out
+
+
+# The pipe rings on ports facing up are solid behind their opening (Z 805..900, the port at 940), like a machine's port: the
+# inner two stand past the deck's collision (it ends at Y 1194.5, the ports are at 1200), and the build gun aimed at them
+# went through to the ground (dev177). Belt ports have their floor hole there, and all other ports a surface behind them.
+UP_RING_SOLID_Z = (805.0, 900.0)
+UP_RING_SOLID_HALF = 100.0
+
+
+def port_solids(kind, layout, direction):
+    """[(component name, centre, half extent)] of the invisible boxes in a base's pipe rings (UBoxComponents)."""
+    if kind != "Fluid" or direction != "Up":
+        return []
+    low, high = UP_RING_SOLID_Z
+    return [(f"PortSolid{index}", (port_placement(direction, index, kind)[0][0], port_placement(direction, index, kind)[0][1], (low + high) * 0.5),
+             (UP_RING_SOLID_HALF, UP_RING_SOLID_HALF, (high - low) * 0.5)) for index in range(4)]
 
 
 CARGO_VANILLA = {"Freight": ("Build_TrainDockingStation", "Desc_TrainDockingStation", "Recipe_TrainDockingStation"),
@@ -347,9 +382,9 @@ WALKWAY_ON_GANTRY = (0.0, -372.0, 0.0)  # a walkway's pivot relative to its gant
 DECK_SIDE = {"StationRight": -1.0}  # default +1
 ONE_SIDED = ("Station", "StationRight", "Empty") + tuple(name for name in CARGO if name not in VERTICAL)
 # Deck asset per base: the shipped slab, which OSRuntimeSlice.cpp fills at load. Already in the base's frame. Empty uses
-# the station deck.
+# the station deck; cargo bases with ports below or above one without the vanilla platform's side ports (Blank).
 DECK_SLICE = {"Station": "Deck_Station", "StationRight": "Deck_StationRight", "Empty": "Deck_Station",
-              **{name: f"Deck_{PIECES[name][5][0]}" for name in CARGO}}
+              **{name: f"Deck_{PIECES[name][5][0]}{'Blank' if PIECES[name][5][2] in ('Below', 'Up') else ''}" for name in CARGO}}
 MESH_DIR = f"{ROOT}/Meshes"
 # The shipped meshes hold no game geometry: plain boxes (min, max), roughly the piece's size, which show only if the
 # runtime cut fails. The cuts are in OSRuntimeSlice.cpp (same names: SM_OS_<name>).
@@ -358,7 +393,8 @@ def _deck(y0, y1):
 
 
 PLACEHOLDER_MESHES = {"Deck_Station": _deck(415.0, 1310.0), "Deck_StationRight": _deck(-1310.0, -415.0),
-                      "Deck_Freight": _deck(400.0, 1313.0), "Deck_Fluid": _deck(400.0, 1308.0)}
+                      "Deck_Freight": _deck(400.0, 1313.0), "Deck_Fluid": _deck(400.0, 1308.0),
+                      "Deck_FreightBlank": _deck(400.0, 1295.0), "Deck_FluidBlank": _deck(400.0, 1301.0)}
 for _style in STYLES:
     _under = BEAM_UNDERSIDE[_style]
     for _kit, (_, _foot_z) in KIT_SETS.items():
@@ -376,6 +412,7 @@ for _style in TWO_HALVES:
     for _kit in KIT_SETS:
         PLACEHOLDER_MESHES[f"Gantry_{_style}_{_kit}_Far"] = PLACEHOLDER_MESHES[f"Gantry_{_style}_{_kit}"]
 PLACEHOLDER_MESHES["NameSign"] = ((-22.0, -572.0, -92.0), (22.0, 572.0, 92.0))
+PLACEHOLDER_MESHES["PortBack"] = ((-98.0, -1.0, 78.0), (98.0, 1.0, 273.0))
 PLACEHOLDER_MATERIAL = "/Game/FactoryGame/Buildable/-Shared/Material/MI_Factory_01"
 SEED_MESH = "/Engine/BasicShapes/Cube"  # duplicated, then rebuilt as our slab (Python has no StaticMesh factory)
 # Vanilla cargo visuals to hide (kept as components: code looks some of them up). The container box stays (the cargo
@@ -573,34 +610,36 @@ def kit_for(name):
         return [(placeholder(name), (0.0, 0.0, 0.0), 0.0, (1.0, 1.0, 1.0), None, [])]
     parts = [(placeholder(f"Walkway_{kit}"), (0.0, 0.0, 0.0), 0.0, (1.0, 1.0, 1.0), kit, []) for kit in WALKWAY_KITS]
     # The cargo catwalks' ladder from the ground up the base's back wall: the game's ladder segments, stacked.
-    for kit in CARGO_WALKWAY_KITS:
-        parts += [(LADDER_MESH, (BACK_LADDER_X, BACK_LADDER_MESH_Y, -KIT_SETS["C"][1] + LADDER_SEGMENT * index), 180.0,
-                   (1.0, 1.0, 1.0), kit, []) for index in range(BACK_LADDER_SEGMENTS)]
+    for kit, ladder_xs in BACK_LADDERS.items():
+        parts += [(LADDER_MESH, (x, BACK_LADDER_MESH_Y, -KIT_SETS["C"][1] + LADDER_SEGMENT * index), 180.0,
+                   (1.0, 1.0, 1.0), kit, []) for x in ladder_xs for index in range(BACK_LADDER_SEGMENTS)]
     return parts
 
 
 # Walkways: a climbable ladder (the vanilla station's own ladder component class) on the catwalk's ladder, per kit set
-# that has one; the narrow catwalk (K) has no ladder mesh. The vanilla station's -Y ladder box is at (410, -1215, 460),
-# yaw -90, scale (1, 1.08, 11) of the class's 32 cm box (Z 108..812). In the walkway's frame (OSRuntimeSlice.cpp
-# WalkwayRecipe: + (0, 1004, ShiftZ), then turned 180): (-410, 211, 460 + ShiftZ), yaw 90; ShiftZ 0 (S), -140 (C).
+# that has one; the cargo catwalks (C, K) have none (OSRuntimeSlice.cpp), only the one up the base's back wall, below.
+# The vanilla station's -Y ladder box is at (410, -1215, 460), yaw -90, scale (1, 1.08, 11) of the class's 32 cm box
+# (Z 108..812). In the walkway's frame (OSRuntimeSlice.cpp WalkwayRecipe: + (0, 1004, ShiftZ), then turned 180):
+# (-410, 211, 460), yaw 90.
 LADDER_CLASS = "/Game/FactoryGame/Buildable/-Shared/Ladder/BP_LadderComponent.BP_LadderComponent_C"
 # F is the +Y catwalk, not turned: its ladder is at X +410, against that half's tower.
-WALKWAY_LADDERS = {"S": (-410.0, 211.0, 460.0), "C": (-410.0, 211.0, 320.0), "F": (410.0, 211.0, 460.0)}
+WALKWAY_LADDERS = {"S": (-410.0, 211.0, 460.0), "F": (410.0, 211.0, 460.0)}
 LADDER_YAW = 90.0
 LADDER_SCALE = (1.0, 1.0800781, 11.0)
 # The cargo catwalks (C, K; floor top base Z 1400, back edge base Y 1315) are reached from the ground by a ladder up the
-# base's back wall (its housing reaches base Y 1314 at most), at X -340: clear of the crane tower (X +-219) and the
-# station gantry's column (+-296). Walkway frame on cargo bases = base - (0, 723, 740). The game's own ladder: 2 m
+# base's back wall (its housing reaches base Y 1314 at most), at X -606: beside the side ports (X -177..-421), beside the
+# station gantry's tower head, which leaves only 1.5 m over the catwalk (X -567..-8), and between two posts of the back
+# railing (X -658 and -548). The narrow catwalk (K) is cut in two by the crane's tower: it has a second one at the other
+# end. Walkway frame on cargo bases = base - (0, 723, 740). The game's own ladder: 2 m
 # segments (SM_Ladder_2m_01, X +-39, Y -1..11), turned so their back faces the wall, 7 from the ground to the floor; its
 # box (the class's 32 cm box scaled) 64 cm deep in front of them, 80 wide, base Z 0..1420 (20 above the floor, as
-# vanilla's). The back railing has a gap over it (OSRuntimeSlice.cpp BackLadderX).
-CARGO_WALKWAY_KITS = ("C", "K")
+# vanilla's). The back railing has a gap over each (OSRuntimeSlice.cpp BackLadderX).
+BACK_LADDERS = {"C": (-606.0,), "K": (-606.0, 606.0)}
 LADDER_MESH = "/Game/FactoryGame/Buildable/Building/Ladder/Mesh/SM_Ladder_2m_01"
 LADDER_SEGMENT = 200.0
-BACK_LADDER_X = -340.0
 BACK_LADDER_SEGMENTS = 7
 BACK_LADDER_MESH_Y = 1327.0 - 723.0
-BACK_LADDER_BOX = ((BACK_LADDER_X, 1354.0 - 723.0, 710.0 - 740.0), -90.0, (1.0, 1.25, 710.0 / 32.0))
+BACK_LADDER_BOX = ((1354.0 - 723.0, 710.0 - 740.0), -90.0, (1.0, 1.25, 710.0 / 32.0))  # (Y, Z), yaw, scale
 
 
 def ladders_for(name):
@@ -608,29 +647,30 @@ def ladders_for(name):
     if name != "Walkway":
         return []
     out = [(f"KitLadder{kit}0", location, LADDER_YAW, LADDER_SCALE, kit) for kit, location in WALKWAY_LADDERS.items()]
-    location, yaw, scale = BACK_LADDER_BOX
-    out += [(f"KitLadder{kit}1", location, yaw, scale, kit) for kit in CARGO_WALKWAY_KITS]
+    (y, z), yaw, scale = BACK_LADDER_BOX
+    out += [(f"KitLadder{kit}{index + 1}", (x, y, z), yaw, scale, kit)
+            for kit, ladder_xs in BACK_LADDERS.items() for index, x in enumerate(ladder_xs)]
     return out
 
 
 # Ladder backstops: the game's ladder movement (PhysLadder, disassembled) keeps a climber on the ladder's line only
 # sideways; along the wall direction it leaves them to whatever is behind the ladder (vanilla: its tower wall, right
-# there). Ours had a gap or nothing (dev88 trace): on the walkway ladders the climber hung 61 cm behind the line, against
+# there). Ours have a gap or nothing (dev88 trace): on the walkway ladders the climber hung 61 cm behind the line, against
 # the gantry, and hit the walkway floor beside its opening; up the cargo bases' back wall they slid off onto the outer
 # wall's top (Z 857) on the way to the catwalk (1400). So each ladder gets an invisible wall that blocks players only,
 # set in the ladder box's own frame (+X = the wall direction): (front face behind the line, from U, to U, half width),
 # U from the box's centre.
 LADDER_STOP_THICKNESS = 10.0
-LADDER_STOPS = {"0": (45.0, -352.0, 250.0, 60.0),    # walkway ladders (S, C): box bottom to 30 cm under the floor (U +280)
-                "1": (54.0, 87.0, 680.0, 50.0)}      # back ladder: in line with the outer wall, from under its top (base Z
-                                                     # 797) to under the catwalk floor (1390); box centre base Z 710
+LADDER_STOPS = {"0": (45.0, -352.0, 250.0, 60.0),    # walkway ladders (S, F): box bottom to 30 cm under the floor (U +280)
+                "1": (54.0, -700.0, 680.0, 50.0)}    # back ladder, 1.1 m off the outer wall (base Y 1300): from the ground
+                                                     # (base Z 10) to under the catwalk floor (1390); box centre base Z 710
 
 
 def ladder_stops_for(name):
     """[(component name, location, yaw, half extent, kit)] of a piece's ladder backstops (UBoxComponents)."""
     out = []
     for ladder_name, (x, y, z), yaw, _, kit in ladders_for(name):
-        front, low, high, half_width = LADDER_STOPS[ladder_name[-1]]
+        front, low, high, half_width = LADDER_STOPS["0" if ladder_name.endswith("0") else "1"]
         depth = front + LADDER_STOP_THICKNESS * 0.5
         turn = math.radians(yaw)
         location = (x + depth * math.cos(turn), y + depth * math.sin(turn), z + (low + high) * 0.5)
@@ -1178,8 +1218,16 @@ def make_piece(piece, menu):
     if cargo:
         # dev91's hole frames (PortHole*) and any housing a layout no longer has.
         frames = port_frames(*cargo)
-        remove_stale_components(blueprint, {f[0] for f in frames}, ("PortHole", "PortMouth"))
-        for frame_name, mesh_path, location, rotation in frames:
+        solids = port_solids(*cargo)
+        remove_stale_components(blueprint, {f[0] for f in frames} | {s[0] for s in solids}, ("PortHole", "PortMouth", "PortBack", "PortSolid"))
+        for solid_name, centre, extent in solids:
+            solid = add_component(blueprint, solid_name, unreal.BoxComponent)
+            solid.modify()
+            solid.set_editor_property("relative_location", unreal.Vector(*centre))
+            solid.set_editor_property("box_extent", unreal.Vector(*extent))
+            solid.set_editor_property("hidden_in_game", True)
+            solid.set_collision_profile_name("BlockAll")
+        for frame_name, mesh_path, location, rotation, scale in frames:
             mesh = unreal.load_asset(mesh_path)
             if mesh is None:
                 fail(f"{mesh_path} missing")
@@ -1188,9 +1236,10 @@ def make_piece(piece, menu):
             frame.set_editor_property("static_mesh", mesh)
             frame.set_editor_property("relative_location", unreal.Vector(*location))
             frame.set_editor_property("relative_rotation", unreal.Rotator(**rotation))
+            frame.set_editor_property("relative_scale3d", unreal.Vector(*scale))
             frame.set_collision_profile_name("NoCollision")   # looks only: the belts and pipes go through it
         if frames:
-            info(f"Build_OS_{piece}: {len(frames)} port housing(s) ({cargo[2]})")
+            info(f"Build_OS_{piece}: {len(frames)} port housing part(s) ({cargo[2]})")
     if piece in CARGO:
         power = inherited_component(blueprint, "FGPowerConnection")
         power.modify()
@@ -1407,15 +1456,19 @@ def make_station_piece(name, menu, order):
 
 
 def main():
-    # Static meshes compile synchronously here: with async compilation an editor worker thread crashed (access
-    # violation in MeshUtilities) before the first placeholder was built in 2 of 5 runs (dev41, dev44), likely racing
-    # the delete/duplicate/rebuild of SM_OS_* meshes. The console setting outranks the project setting.
+    # Static meshes compile synchronously here, and their distance fields build inline (r.AOAsyncBuildQueue=0, set by
+    # build.ps1 on the command line). An editor worker crashed in MeshUtilities while a mesh's distance field was still
+    # building on it and the next build of that mesh cancelled the job. The console setting outranks the project setting.
     unreal.SystemLibrary.execute_console_command(None, "Editor.AsyncStaticMeshCompilation 0")
     unreal.SystemLibrary.execute_console_command(None, "Editor.AsyncStaticMeshCompilationFinishAll")
     async_meshes = unreal.SystemLibrary.get_console_variable_int_value("Editor.AsyncStaticMeshCompilation")
     if async_meshes != 0:
         fail(f"Editor.AsyncStaticMeshCompilation is still {async_meshes}")
     info("Static mesh compilation: synchronous")
+    async_fields = unreal.SystemLibrary.get_console_variable_int_value("r.AOAsyncBuildQueue")
+    if async_fields != 0:
+        fail(f"r.AOAsyncBuildQueue is {async_fields}, not 0: run this through build.ps1")
+    info("Distance fields: built inline")
     menu = make_menu()
     for mesh_name in sorted(PLACEHOLDER_MESHES):
         make_placeholder_mesh(mesh_name)

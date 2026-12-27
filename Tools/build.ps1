@@ -69,7 +69,11 @@ function Wait-ZenServerExit([datetime]$Since) {
 function Invoke-EditorScript([string]$Script, [string]$SuccessMarker) {
     $editorLog = "$Root\Saved\Logs\FactoryGame.log"
     $started = Get-Date
-    $code = Invoke-Logged $EditorCmd @($Project, '-run=pythonscript', "-script=$Script", '-unattended', '-nullrhi', '-nosplash', '-nop4') -NoFail
+    # r.AOAsyncBuildQueue=0: mesh distance fields build inline instead of on a worker. A worker still building one while
+    # the next build of the same mesh cancelled it crashed the editor in MeshUtilities (dev41, dev44, dev144, rel014).
+    # The CVar is read-only, so it can only come from an ini; create_assets.py checks that it took.
+    $code = Invoke-Logged $EditorCmd @($Project, '-run=pythonscript', "-script=$Script", '-unattended', '-nullrhi', '-nosplash', '-nop4',
+        '-ini:Engine:[ConsoleVariables]:r.AOAsyncBuildQueue=0') -NoFail
     Wait-ZenServerExit $started
     # The editor log is kept even when the editor crashed (dev41 and dev44's create_assets crashes left none), but only
     # this run's: an older one would mislead.

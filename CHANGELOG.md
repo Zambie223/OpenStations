@@ -2,6 +2,20 @@
 
 Changes since the first public release are listed here, newest first.
 
+## 0.1.4 (pre-release)
+
+- New: the Footbridge. It snaps onto the front of a gantry walkway and crosses over the track; built from both sides of a
+  back-to-back pair, the two halves meet in the middle. The walkway's railing opens where it starts, and an end that
+  meets nothing gets a railing.
+- New: Walkway Stairs. They snap onto the back of a station or empty base's gantry walkway and lead down to the deck.
+- New: Connecting Stairs. They lead from a station or empty base's walkway up to the higher one of a freight or fluid base
+  next to it.
+- New: Ground Stairs, from the walkway of a freight or fluid base with its ports below down to the ground behind it.
+- Changed: the build menu icons of the under-track and side-port bases show how they look now.
+- Fixed: the wide walkway on freight and fluid bases had two holes in its floor, either side of the tower, where you stood
+  on nothing visible.
+- Fixed: behind a station or empty base's walkway, an invisible floor went on 1.4 m past its back edge.
+
 ## 0.1.3 (pre-release)
 
 - New: the loaders have sounds. The side, over-track and under-track loaders play the game's truck station arm sounds as

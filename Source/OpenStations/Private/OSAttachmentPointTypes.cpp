@@ -47,10 +47,52 @@ UOSAttach_MiddleSocket::UOSAttach_MiddleSocket()
 	mAllowedAttachmentPointSnapTypes.Add(UOSAttach_GantryMiddleSlot::StaticClass());
 }
 
+UOSAttach_WalkwayBridgeSlot::UOSAttach_WalkwayBridgeSlot()
+{
+	mAllowedAttachmentPointSnapTypes.Add(UOSAttach_BridgeSocket::StaticClass());
+}
+
+UOSAttach_BridgeSocket::UOSAttach_BridgeSocket()
+{
+	mAllowedAttachmentPointSnapTypes.Add(UOSAttach_WalkwayBridgeSlot::StaticClass());
+}
+
+UOSAttach_WalkwayStairsSlot::UOSAttach_WalkwayStairsSlot()
+{
+	mAllowedAttachmentPointSnapTypes.Add(UOSAttach_StairsSocket::StaticClass());
+}
+
+UOSAttach_StairsSocket::UOSAttach_StairsSocket()
+{
+	mAllowedAttachmentPointSnapTypes.Add(UOSAttach_WalkwayStairsSlot::StaticClass());
+}
+
+UOSAttach_WalkwayLinkSlot::UOSAttach_WalkwayLinkSlot()
+{
+	mAllowedAttachmentPointSnapTypes.Add(UOSAttach_LinkSocket::StaticClass());
+}
+
+UOSAttach_LinkSocket::UOSAttach_LinkSocket()
+{
+	mAllowedAttachmentPointSnapTypes.Add(UOSAttach_WalkwayLinkSlot::StaticClass());
+}
+
+UOSAttach_WalkwayGroundSlot::UOSAttach_WalkwayGroundSlot()
+{
+	mAllowedAttachmentPointSnapTypes.Add(UOSAttach_GroundSocket::StaticClass());
+}
+
+UOSAttach_GroundSocket::UOSAttach_GroundSocket()
+{
+	mAllowedAttachmentPointSnapTypes.Add(UOSAttach_WalkwayGroundSlot::StaticClass());
+}
+
 bool OpenStations::IsSocketType(const TSubclassOf<UFGAttachmentPointType> Type)
 {
 	return Type == UOSAttach_GantrySocket::StaticClass() || Type == UOSAttach_WalkwaySocket::StaticClass()
-		|| Type == UOSAttach_MiddleSocket::StaticClass();
+		|| Type == UOSAttach_MiddleSocket::StaticClass() || Type == UOSAttach_BridgeSocket::StaticClass()
+		|| Type == UOSAttach_StairsSocket::StaticClass() || Type == UOSAttach_LinkSocket::StaticClass()
+		|| Type == UOSAttach_GroundSocket::StaticClass();
 }
 
 namespace

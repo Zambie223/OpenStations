@@ -78,6 +78,17 @@ void UOSPieceRegistry::RequestBeamEndRefresh()
 void UOSPieceRegistry::RefreshBeamEnds()
 {
 	bBeamEndRefreshPending = false;
+	// First the models: a piece can link to its parent before the parent knows its base (on load and on clients). Snapshot
+	// the list: a change of model calls the Blueprint event.
+	TArray<AOSStationPiece*> All;
+	GetAll(All);
+	for (AOSStationPiece* Piece : All)
+	{
+		if (Piece && !Piece->IsActorBeingDestroyed() && !Piece->SitsOnBase())
+		{
+			Piece->RefreshVariant();
+		}
+	}
 	TArray<AOSStationPiece*> Gantries;
 	TArray<FVector> Tips;
 	for (const TWeakObjectPtr<AOSStationPiece>& Entry : Pieces)
@@ -107,6 +118,30 @@ void UOSPieceRegistry::RefreshBeamEnds()
 		}
 		Gantries[Index]->UpdateBeamEnd(Others);
 		Gantries[Index]->UpdateHalf(Nearby);
+	}
+	// Footbridges and connecting stairs: end railings, and the openings in walkways' railings.
+	TArray<AOSStationPiece*> Bridges;
+	TArray<FVector> BridgeTips;
+	for (AOSStationPiece* Piece : All)
+	{
+		if (!Piece || Piece->IsActorBeingDestroyed())
+		{
+			continue;
+		}
+		Piece->UpdateRailOpenings();
+		Piece->UpdateLinkEnd(All);
+		FVector Tip;
+		if (Piece->GetBridgeTip(Tip))
+		{
+			Bridges.Add(Piece);
+			BridgeTips.Add(Tip);
+		}
+	}
+	for (int32 Index = 0; Index < Bridges.Num(); ++Index)
+	{
+		Others = BridgeTips;
+		Others.RemoveAt(Index);
+		Bridges[Index]->UpdateBridgeEnd(Others);
 	}
 }
 
@@ -139,14 +174,28 @@ void UOSPieceRegistry::ReleasePairCheck(const AActor* Base)
 	PairChecks.Remove(FObjectKey(Base));
 }
 
-void UOSPieceRegistry::GetChildrenOf(const AOSStationPiece* Gantry, TArray<AOSStationPiece*>& Out) const
+void UOSPieceRegistry::GetChildrenOf(const AOSStationPiece* Parent, TArray<AOSStationPiece*>& Out) const
 {
 	for (const TWeakObjectPtr<AOSStationPiece>& Entry : Pieces)
 	{
 		AOSStationPiece* Piece = Entry.Get();
-		if (Piece && Gantry && Piece->GetParentPiece() == Gantry)
+		if (Piece && Parent && Piece->GetParentPiece() == Parent)
 		{
 			Out.Add(Piece);
+		}
+	}
+}
+
+void UOSPieceRegistry::GetAllAbove(const AOSStationPiece* Piece, TArray<AOSStationPiece*>& Out) const
+{
+	TArray<AOSStationPiece*> Children;
+	GetChildrenOf(Piece, Children);
+	for (AOSStationPiece* Child : Children)
+	{
+		if (!Out.Contains(Child))
+		{
+			Out.Add(Child);
+			GetAllAbove(Child, Out);
 		}
 	}
 }

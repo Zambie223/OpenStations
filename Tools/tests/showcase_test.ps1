@@ -3,10 +3,10 @@
 # "OPENSTATIONS SHOWCASE DONE", collects the log and screenshots, then removes the mod and every test save again.
 # No real input is used. Everything is on M: except the test session's autosaves in the real save folder, which are
 # deleted while the game still runs (so the Steam Cloud exit sync records the deletion).
-#   powershell -NoProfile -ExecutionPolicy Bypass -File showcase_test.ps1 [-Zip <path>] [-WaitSeconds 900]
+#   powershell -NoProfile -ExecutionPolicy Bypass -File showcase_test.ps1 [-Zip <path>] [-WaitSeconds 1200]
 param(
   [string]$Zip = 'M:\Satismod\sfmod-openstations\Saved\ArchivedPlugins\OpenStations\OpenStations-Windows.zip',
-  [int]$WaitSeconds = 900,
+  [int]$WaitSeconds = 1200,
   [string]$OutDir = 'M:\Satismod\BuildTemp\openstations-tests\showcase',
   # Another dev run through the same safety steps (film_test.ps1): what to start, its "done" line, its session name
   # (unique: the saves named after it are deleted) and the window size.

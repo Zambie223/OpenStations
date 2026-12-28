@@ -20,7 +20,7 @@ $steps = Join-Path $OutDir 'buildmenu_steps.txt'
 @(
   '25 TestHelper.Widgets',
   '26 TestHelper.Focus',
-  '29 TestHelper.Wheel 840x700 -15',
+  '29 TestHelper.Wheel 840x700 -40',
   '30 TestHelper.Widgets Build'
 ) | Set-Content -LiteralPath $steps -Encoding ascii
 & "$PSScriptRoot\showcase_test.ps1" -Zip $Zip -WaitSeconds $WaitSeconds -OutDir $OutDir -Session 'OpenStationsBuildMenu' -ResX 1920 -ResY 1080 `

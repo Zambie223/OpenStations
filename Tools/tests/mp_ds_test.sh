@@ -272,6 +272,11 @@ if [ $WORLD != showcase ]; then
   [ "$SEEN" = 4 ] || { echo "RESULT FAIL: the client saw $SEEN of 4 $WORLD transfers"; BAD=1; }
 fi
 echo "client transfers: $STARTS started, $ENDS ended"
+if [ $WORLD = showcase ]; then   # the film worlds have few or no pieces
+  echo "== the pieces as the server and the client show them"
+  server_log > "$OUT/server-pieces.log"
+  python "$(dirname "$0")/compare_pieceviews.py" "$(cygpath -m "$OUT/server-pieces.log")" "$(cygpath -m "$CLIENT_LOG")" || BAD=1
+fi
 { server_log; cat "$CLIENT_LOG"; } | grep -aq 'Fatal error\|Assertion failed\|Unhandled Exception' && { echo "RESULT FAIL: a crash (see the logs)"; BAD=1; }
 [ $BAD = 0 ] && echo "RESULT PASS"
 echo "== done"

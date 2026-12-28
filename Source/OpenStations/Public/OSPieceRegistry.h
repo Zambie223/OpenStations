@@ -34,16 +34,19 @@ public:
 	 */
 	bool ClaimPairCheck(const AActor* Base);
 	void ReleasePairCheck(const AActor* Base);
-	/** Walkways and spans sitting on this gantry. */
-	void GetChildrenOf(const AOSStationPiece* Gantry, TArray<AOSStationPiece*>& Out) const;
+	/** Pieces sitting on this one: walkways and spans on a gantry, a footbridge on a walkway. */
+	void GetChildrenOf(const AOSStationPiece* Parent, TArray<AOSStationPiece*>& Out) const;
+	/** Those, and what sits on them in turn. */
+	void GetAllAbove(const AOSStationPiece* Piece, TArray<AOSStationPiece*>& Out) const;
 	/** Pieces whose link is missing (base or parent gone), e.g. after their base was replaced. */
 	void GetOrphans(TArray<AOSStationPiece*>& Out) const;
 	/** Every live piece. */
 	void GetAll(TArray<AOSStationPiece*>& Out) const;
 
-	/** Re-decides every gantry's beam end on the next tick (coalesced: a loading save asks once per piece). */
+	/** Re-decides every beam end, footbridge end and railing opening on the next tick (coalesced: a loading save asks once per piece). */
 	void RequestBeamEndRefresh();
-	/** Shows each gantry's beam end unless a span or another gantry's tip continues its beam. */
+	/** Shows each gantry's beam end unless a span or another gantry's tip continues its beam, each footbridge's end railing
+	 * unless another footbridge meets it, and opens the railings of walkways with a footbridge. */
 	void RefreshBeamEnds();
 
 	// Re-applies every piece's lights when the "Station lights" Mod Option changes (this machine's own setting).

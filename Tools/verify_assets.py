@@ -200,6 +200,9 @@ def verify_station_piece(name):
     blueprint = unreal.load_asset(f"{directory}/Build_OS_{name}")
     halves = {a.get_path_name().split(".")[0]: b.get_path_name().split(".")[0] for a, b in cdo.get_editor_property("m_far_half_meshes").items()}
     check(halves == spec.far_half_meshes(name), f"Build_OS_{name} other-half meshes {halves}, expected {spec.far_half_meshes(name)}")
+    for prop, expected in (("m_open_meshes", spec.open_meshes(name)), ("m_back_open_meshes", spec.back_open_meshes(name))):
+        opened = {a.get_path_name().split(".")[0]: b.get_path_name().split(".")[0] for a, b in cdo.get_editor_property(prop).items()}
+        check(opened == expected, f"Build_OS_{name} {prop} {opened}, expected {expected}")
     # Every kit part, with its set's tag; only the station-base set (S) and untagged parts start shown.
     for part_name, (mesh_path, location, _, _, kit, extra_tags) in zip(spec.kit_component_names(name), spec.kit_for(name)):
         _, part = spec.find_subobject(blueprint, part_name)
@@ -259,7 +262,7 @@ def verify_station_piece(name):
             check(near(spot.get_editor_property("relative_rotation").pitch, -90.0), f"Build_OS_{name}.{spot_name} doesn't point down")
     check(len(light_names) == {"Gantry": 4, "Span": 2}.get(name.split("_")[0], 0), f"Build_OS_{name} has {len(light_names)} lights")
     boxes = cdo.get_editor_property("m_piece_clearance_boxes")
-    check(len(boxes) == 1, f"Build_OS_{name} has no clearance box")
+    check(len(boxes) == len(spec.clearances_of(name)), f"Build_OS_{name} has {len(boxes)} clearance box(es)")
     for box in boxes:
         # Inside its base's 16 m, or a piece next to a neighbouring base can't be placed (dev38).
         lo, hi = box.get_editor_property("min"), box.get_editor_property("max")

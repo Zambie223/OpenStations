@@ -11,7 +11,7 @@ Phase 2 assets (class paths are saved in save files: never rename them once a re
   /OpenStations/Schematics/Schematic_OS_<Group>                   hidden custom schematics, granted in code when the
                                                                   vanilla counterpart's recipe is available
 Phase 3 assets:
-  /OpenStations/Buildable/Pieces/Build_OS_<Piece>                 gantries, walkway, end stops, middle spans, tip cap
+  /OpenStations/Buildable/Pieces/Build_OS_<Piece>                 gantries, walkway, footbridge, stairs, middle spans
                                                                   (AOSStationPiece), with Desc_/Recipe_ and the
                                                                   Schematic_OS_Pieces unlock
   Every base also gets an OS_GantrySlot attachment point (what gantries snap to).
@@ -408,6 +408,40 @@ PLACEHOLDER_MESHES["Walkway_S"] = ((-800.0, -180.0, 740.0), (800.0, 284.0, 800.0
 PLACEHOLDER_MESHES["Walkway_C"] = ((-800.0, -180.0, 600.0), (800.0, 592.0, 660.0))
 PLACEHOLDER_MESHES["Walkway_K"] = ((-800.0, 272.0, 600.0), (800.0, 592.0, 660.0))
 PLACEHOLDER_MESHES["Walkway_F"] = PLACEHOLDER_MESHES["Walkway_S"]
+# Footbridge (OSRuntimeSlice.cpp BridgeRecipe): from the front edge of a walkway's floor (walkway Y -170.7) to the pair
+# midpoint. kit set -> (walkway's floor top Z in its frame, reach, the deck's height over that floor). Station bases: steps up
+# over a tank car (top base Z 775), the deck at base Z 945; freight and fluid bases: level, base Z 1391.
+WALKWAY_EDGE_Y = -170.7
+BRIDGE_KITS = {"S": (791.0, 829.0, 154.0), "C": (651.0, 952.0, 0.0)}
+# Walkway sets a footbridge fits (S and F in the same place). Not K: its catwalk is behind the crane.
+BRIDGE_SLOTS = {"S": "S", "F": "S", "C": "C"}
+for _kit in BRIDGE_SLOTS:
+    PLACEHOLDER_MESHES[f"Walkway_{_kit}_Open"] = PLACEHOLDER_MESHES[f"Walkway_{_kit}"]
+for _kit, (_, _reach, _deck_z) in BRIDGE_KITS.items():
+    PLACEHOLDER_MESHES[f"Bridge_{_kit}"] = ((-135.0, -_reach, _deck_z - 38.0), (135.0, 0.0, _deck_z))
+PLACEHOLDER_MESHES["BridgeEnd"] = ((-135.0, -21.0, -38.0), (135.0, 0.0, 0.0))
+# Stairs (OSRuntimeSlice.cpp StairsRecipe): from the back edge of a station or empty base's walkway down to the deck. One
+# model for both halves: its landing is clear of either tower. (X, Y, Z) of the top of the flight in the walkway's frame; the
+# flight runs along the base toward -X (the piece's +Y).
+STAIRS_ON_WALKWAY = (575.0, 579.0, 791.0)
+STAIRS_YAW = 90.0
+STAIRS_SLOTS = ("S", "F")
+STAIRS_DROP, STAIRS_LENGTH = 691.0, 945.0
+PLACEHOLDER_MESHES["Stairs"] = ((-444.0, -200.0, -STAIRS_DROP), (100.0, 974.0, 0.0))
+# Connecting stairs (OSRuntimeSlice.cpp LinkRecipe): along the same walkways up to the higher one of the next base, either way.
+# The foot's (X, Y, Z) in the walkway's frame, toward +X (negate X for the other way); the piece's -Y leads up.
+LINK_ON_WALKWAY = (80.0, 160.0, 791.0)
+LINK_LENGTH, LINK_RISE = 720.0, 600.0
+PLACEHOLDER_MESHES["Link"] = ((-100.0, -LINK_LENGTH, 0.0), (100.0, 0.0, LINK_RISE))
+PLACEHOLDER_MESHES["LinkEnd"] = ((-100.0, -21.0, -38.0), (100.0, 0.0, 0.0))
+# Ground stairs (OSRuntimeSlice.cpp GroundStairsRecipe): from the back of a freight or fluid base's wide walkway down to the
+# ground, two flights along the base. The top's (X, Y, Z) in the walkway's frame, turned as the other stairs.
+GROUND_ON_WALKWAY = (595.0, 692.0, 651.0)
+GROUND_DROP = 1391.0
+PLACEHOLDER_MESHES["Ground"] = ((-100.0, -200.0, -GROUND_DROP), (300.0, 1125.0, 0.0))
+# The wide walkway with an opening in its back railing for them, without and with the footbridge's in its front railing.
+for _open in ("Back", "OpenBack"):
+    PLACEHOLDER_MESHES[f"Walkway_C_{_open}"] = PLACEHOLDER_MESHES["Walkway_C"]
 for _style in TWO_HALVES:
     for _kit in KIT_SETS:
         PLACEHOLDER_MESHES[f"Gantry_{_style}_{_kit}_Far"] = PLACEHOLDER_MESHES[f"Gantry_{_style}_{_kit}"]
@@ -468,7 +502,7 @@ def gantry_points():
     return points
 
 
-# name -> (kind, display, description, cost, clearance box (centre, size),
+# name -> (kind, display, description, cost, clearance box (centre, size) or a list of them,
 #          attachment points [(component, type, location, yaw, kit set or None)])
 # Clearance (piece space): the tower only for gantries (the beam meets the partner's, spans hang off its end), the
 # catwalk for walkways (S floor at Z 740..800, C at 600..660, railings ~1 m), the beam section for spans.
@@ -506,8 +540,51 @@ STATION_PIECES["Walkway"] = (
     "Gantry over a freight or fluid base it is a narrower one, clear of the crane.",
     [(IRON_PLATE, 4), (IRON_ROD, 4)],
     ((0.0, 52.0, 730.0), (1580.0, 460.0, 340.0)),
-    [("OS_Socket", "WalkwaySocket", (0.0, 0.0, 0.0), 0.0, None)])
-STATION_PIECE_ORDER = ["Gantry_Station", "Gantry_Freight", "Gantry_Fluid", "Walkway", "Span_Station", "Span_Freight", "Span_Fluid"]
+    [("OS_Socket", "WalkwaySocket", (0.0, 0.0, 0.0), 0.0, None)]
+    + [(f"OS_BridgeSlot_{_kit}", "WalkwayBridgeSlot", (0.0, WALKWAY_EDGE_Y, BRIDGE_KITS[_set][0]), SAME_WAY, _kit) for _kit, _set in BRIDGE_SLOTS.items()]
+    + [(f"OS_StairsSlot_{_kit}", "WalkwayStairsSlot", STAIRS_ON_WALKWAY, SAME_WAY + STAIRS_YAW, _kit) for _kit in STAIRS_SLOTS]
+    + [(f"OS_LinkSlot{_name}_{_kit}", "WalkwayLinkSlot", (_way * LINK_ON_WALKWAY[0], *LINK_ON_WALKWAY[1:]), SAME_WAY + _way * 90.0, _kit)
+       for _kit in STAIRS_SLOTS for _name, _way in (("A", 1.0), ("B", -1.0))]
+    + [("OS_GroundSlot_C", "WalkwayGroundSlot", GROUND_ON_WALKWAY, SAME_WAY + STAIRS_YAW, "C")])
+# Clearance: a person's height over the steps and the deck (one box for both sets), clear of the train below.
+STATION_PIECES["Bridge"] = (
+    "BRIDGE", "Footbridge", "A footbridge from a Gantry Walkway over the track. Snaps onto the walkway's front, not onto the "
+    "narrow one beside a crane. On a station or empty base it climbs over the train, on a freight or fluid base it runs level. "
+    "Built from both sides of a back-to-back pair, the two halves meet in the middle; its end closes by itself where nothing "
+    "meets it.",
+    [(STEEL_BEAM, 2), (IRON_PLATE, 6), (IRON_ROD, 4)],
+    ((0.0, -405.0, 155.0), (300.0, 790.0, 190.0)),
+    [("OS_Socket", "BridgeSocket", (0.0, 0.0, 0.0), 0.0, None)])
+# Clearance: the landing, and the flight in four stretches, so what stands under it (the name sign, belts) isn't in its way.
+_STRETCH, _STRETCH_DROP = STAIRS_LENGTH / 4.0, STAIRS_DROP / 4.0
+STATION_PIECES["Stairs"] = (
+    "STAIRS", "Walkway Stairs", "Stairs from a Gantry Walkway down to the deck. Snaps onto the back of the walkway of a station or "
+    "empty base.",
+    [(STEEL_BEAM, 2), (IRON_PLATE, 8), (IRON_ROD, 4)],
+    [((-174.0, -100.0, 85.0), (528.0, 190.0, 200.0))]
+    + [((0.0, _STRETCH * (_i + 0.5), 85.0 - _STRETCH_DROP * (_i + 0.5)), (190.0, _STRETCH, 200.0 + _STRETCH_DROP)) for _i in range(4)],
+    [("OS_Socket", "StairsSocket", (0.0, 0.0, 0.0), 0.0, None)])
+_LINK_STRETCH, _LINK_STRETCH_RISE = LINK_LENGTH / 4.0, LINK_RISE / 4.0
+STATION_PIECES["Link"] = (
+    "LINK", "Connecting Stairs", "Stairs from the Gantry Walkway of a station or empty base up to the higher walkway of the freight or "
+    "fluid base next to it. Snaps onto the walkway's floor, toward either end. The higher walkway must be the wide one, on a "
+    "Station Gantry; where there is none, a railing closes the top.",
+    [(STEEL_BEAM, 2), (IRON_PLATE, 6), (IRON_ROD, 4)],
+    [((0.0, -_LINK_STRETCH * (_i + 0.5), 105.0 + _LINK_STRETCH_RISE * (_i + 0.5)), (190.0, _LINK_STRETCH - 2.0, 180.0 + _LINK_STRETCH_RISE)) for _i in range(4)],
+    [("OS_Socket", "LinkSocket", (0.0, 0.0, 0.0), 0.0, None)])
+# Clearance: the top landing, the upper flight, the landing halfway with its legs, the lower flight (in the other direction).
+_GROUND_STRETCH_DROP = GROUND_DROP / 8.0
+STATION_PIECES["Ground"] = (
+    "GROUND", "Ground Stairs", "Stairs from the Gantry Walkway of a freight or fluid base down to the ground behind it. Snaps onto the "
+    "walkway's back. Only on bases with their ports below, and only on the wide walkway of a Station Gantry.",
+    [(STEEL_BEAM, 6), (IRON_PLATE, 16), (IRON_ROD, 8)],
+    [((-2.0, -100.0, 85.0), (190.0, 190.0, 200.0)), ((100.0, 1005.0, -GROUND_DROP / 2.0 + 85.0), (390.0, 230.0, 200.0)),
+     ((100.0, 1035.0, -GROUND_DROP * 0.75 - 10.0), (386.0, 46.0, GROUND_DROP / 2.0 - 20.0))]
+    + [((0.0, _STRETCH * (_i + 0.5), 85.0 - _GROUND_STRETCH_DROP * (_i + 0.5)), (190.0, _STRETCH, 200.0 + _GROUND_STRETCH_DROP)) for _i in range(4)]
+    + [((200.0, STAIRS_LENGTH - _STRETCH * (_i + 0.5), 105.0 - GROUND_DROP / 2.0 - _GROUND_STRETCH_DROP * (_i + 0.5)),
+        (190.0, _STRETCH, 160.0 + _GROUND_STRETCH_DROP)) for _i in range(4)],
+    [("OS_Socket", "GroundSocket", (0.0, 0.0, 0.0), 0.0, None)])
+STATION_PIECE_ORDER = ["Gantry_Station", "Gantry_Freight", "Gantry_Fluid", "Walkway", "Bridge", "Stairs", "Link", "Ground", "Span_Station", "Span_Freight", "Span_Fluid"]
 PIECES_SCHEMATIC = "Pieces"
 
 # ---- Build menu: our own tab, its sections and quick-switch groups ----
@@ -526,7 +603,7 @@ MENU_SECTIONS = [
     ("Pieces", "Gantries and Gantry Pieces", list(STATION_PIECE_ORDER)),
 ]
 # Quick switch (the game's key that cycles between related buildings while one is in the build gun): each base family,
-# the three gantries and the three middle spans. The walkway has no relatives.
+# the three gantries and the three middle spans. The walkway, footbridge and stairs have no relatives.
 QUICK_SWITCH = {
     "Station": ["Station", "StationRight", "StationOver", "StationUnder"],
     "Freight": list(CARGO_PIECES["Freight"]),
@@ -598,6 +675,22 @@ def far_half_meshes(name):
     return {placeholder(f"{name}_{kit}"): placeholder(f"{name}_{kit}_Far") for kit in KIT_SETS} if style in TWO_HALVES else {}
 
 
+def open_meshes(name):
+    """{catwalk mesh: the one opened for a footbridge} of a walkway; {} for every other piece."""
+    if name != "Walkway":
+        return {}
+    out = {placeholder(f"Walkway_{kit}"): placeholder(f"Walkway_{kit}_Open") for kit in BRIDGE_SLOTS}
+    out[placeholder("Walkway_C_Back")] = placeholder("Walkway_C_OpenBack")
+    return out
+
+
+def back_open_meshes(name):
+    """The same for the back railing, opened for ground stairs."""
+    if name != "Walkway":
+        return {}
+    return {placeholder("Walkway_C"): placeholder("Walkway_C_Back"), placeholder("Walkway_C_Open"): placeholder("Walkway_C_OpenBack")}
+
+
 def kit_for(name):
     """[(mesh, location, yaw, scale, kit set or None, extra tags)]"""
     if name.startswith("Gantry_"):
@@ -608,6 +701,16 @@ def kit_for(name):
         return parts
     if name.startswith("Span_"):
         return [(placeholder(name), (0.0, 0.0, 0.0), 0.0, (1.0, 1.0, 1.0), None, [])]
+    if name in ("Stairs", "Ground"):
+        return [(placeholder(name), (0.0, 0.0, 0.0), 0.0, (1.0, 1.0, 1.0), None, [])]
+    if name == "Link":
+        return [(placeholder("Link"), (0.0, 0.0, 0.0), 0.0, (1.0, 1.0, 1.0), "S", []),
+                (placeholder("LinkEnd"), (0.0, -LINK_LENGTH, LINK_RISE), 0.0, (1.0, 1.0, 1.0), "S", [BEAM_END_TAG])]
+    if name == "Bridge":
+        # The end railing's place is where the deck ends: AOSStationPiece::GetBridgeTip reads it.
+        return ([(placeholder(f"Bridge_{kit}"), (0.0, 0.0, 0.0), 0.0, (1.0, 1.0, 1.0), kit, []) for kit in BRIDGE_KITS]
+                + [(placeholder("BridgeEnd"), (0.0, -reach, deck_z), 0.0, (1.0, 1.0, 1.0), kit, [BEAM_END_TAG])
+                   for kit, (_, reach, deck_z) in BRIDGE_KITS.items()])
     parts = [(placeholder(f"Walkway_{kit}"), (0.0, 0.0, 0.0), 0.0, (1.0, 1.0, 1.0), kit, []) for kit in WALKWAY_KITS]
     # The cargo catwalks' ladder from the ground up the base's back wall: the game's ladder segments, stacked.
     for kit, ladder_xs in BACK_LADDERS.items():
@@ -1336,8 +1439,14 @@ def clearance_box(centre, size):
     return unreal.Box(c - half, c + half)
 
 
+def clearances_of(name):
+    """[(centre, size)] of a piece's clearance boxes."""
+    clearance = STATION_PIECES[name][4]
+    return clearance if isinstance(clearance, list) else [clearance]
+
+
 def make_station_piece(name, menu, order):
-    kind, display, description, cost, (centre, size), points = STATION_PIECES[name]
+    kind, display, description, cost, _, points = STATION_PIECES[name]
     directory = f"{ROOT}/Buildable/Pieces"
     blueprint, build_class, cdo = get_or_create_blueprint(directory, f"Build_OS_{name}", must_load_class(PIECE_CLASS))
     cdo.set_editor_property("m_display_name", display)
@@ -1346,13 +1455,14 @@ def make_station_piece(name, menu, order):
     cdo.set_editor_property("m_carries_crane", name in CRANE_GANTRIES)
     # The C++ variant mesh stays empty; the visuals are kit components (whole vanilla meshes by reference).
     cdo.set_editor_property("m_default_mesh", None)
-    halves = {}
-    for path, far_path in far_half_meshes(name).items():
-        mesh, far_mesh = unreal.load_asset(path), unreal.load_asset(far_path)
-        if mesh is None or far_mesh is None:
-            fail(f"{path} or {far_path} missing")
-        halves[mesh] = far_mesh
-    cdo.set_editor_property("m_far_half_meshes", halves)
+    for prop, paths in (("m_far_half_meshes", far_half_meshes(name)), ("m_open_meshes", open_meshes(name)), ("m_back_open_meshes", back_open_meshes(name))):
+        swaps = {}
+        for path, other_path in paths.items():
+            mesh, other = unreal.load_asset(path), unreal.load_asset(other_path)
+            if mesh is None or other is None:
+                fail(f"{path} or {other_path} missing")
+            swaps[mesh] = other
+        cdo.set_editor_property(prop, swaps)
     visual = cdo.get_editor_property("m_visual_mesh")
     visual.modify()
     visual.set_editor_property("static_mesh", None)
@@ -1431,7 +1541,7 @@ def make_station_piece(name, menu, order):
         spot.set_editor_property("volumetric_scattering_intensity", 0.0)
         spot.set_editor_property("component_tags", tags)
         spot.set_editor_property("visible", False)  # off until the C++ turns it on
-    cdo.set_editor_property("m_piece_clearance_boxes", [clearance_box(centre, size)])
+    cdo.set_editor_property("m_piece_clearance_boxes", [clearance_box(centre, size) for centre, size in clearances_of(name)])
     for component, type_name, location, yaw, kit in points:
         add_attachment_point(blueprint, component, type_name, location, yaw, kit)
     unreal.BlueprintEditorLibrary.compile_blueprint(blueprint)

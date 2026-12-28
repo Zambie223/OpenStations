@@ -181,4 +181,9 @@ $after = Get-ChildItem $SaveDir -File | Select-Object Name, Length, LastWriteTim
 "--- save folder diff (empty = unchanged):"; Compare-Object $before $after -Property Name, Length, LastWriteTime | Format-Table | Out-String
 if ($result -ne 'DONE') { "exit 2: result $result"; exit 2 }
 if (-not (Select-String -Path "$OutDir\FactoryGame-client.log" -Pattern '\[OSClient\] players 2' -Quiet -ErrorAction SilentlyContinue)) { 'exit 3: the client never saw 2 players'; exit 3 }
+"--- the pieces as the host and the client show them:"
+if ($Mode -eq 'showcase') {
+  python "$PSScriptRoot\compare_pieceviews.py" "$OutDir\FactoryGame-host.log" "$OutDir\FactoryGame-client.log"
+  if ($LASTEXITCODE -ne 0) { 'exit 4: the client shows some pieces differently'; exit 4 }
+}
 exit 0

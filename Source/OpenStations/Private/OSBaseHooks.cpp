@@ -397,7 +397,7 @@ void OpenStations::BaseHooks::Install()
 			{
 				OutChildren.AddUnique(Gantry);
 				TArray<AOSStationPiece*> Children;
-				Registry->GetChildrenOf(Gantry, Children);
+				Registry->GetAllAbove(Gantry, Children);
 				for (AOSStationPiece* Child : Children)
 				{
 					OutChildren.AddUnique(Child);

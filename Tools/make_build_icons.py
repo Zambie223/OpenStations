@@ -11,6 +11,7 @@ renders/Icon_<name>.png. Re-render whenever a piece's look changes.
 On top of the render (badges are original artwork, drawn here):
 - Under bases (FreightUnder, FluidUnderSide, ...): their pit walls are a black material, so the darks are lifted until the
   box is as bright on average as the plain base of its type (its shape reads instead of a black block).
+- Footbridge and stairs (WALKWAY_LIKE): mostly dark steel and gratings, lifted the same way to the Gantry Walkway's mean.
 - Type badge, bottom right: a droplet for fluid, a crate for freight (bases, gantries and spans alike).
 - Placement badge, bottom left: down arrow = Under/Below, up arrow = Over/Up, side arrow = the Side versions.
 The corners are the emptiest ones over all renders (bottom left: 4.5% covered on average).
@@ -41,11 +42,12 @@ WATER = (92, 182, 242, 255)
 BASE = re.compile(r"^(Station|Empty|Freight|Fluid)(.*)$")
 PLACEMENT = {"": None, "Right": None, "Below": "down", "Under": "down", "Up": "up", "Over": "up",
              "OverSide": "side", "UnderSide": "side"}
+WALKWAY_LIKE = ("Bridge", "Stairs", "Link", "Ground")
 
 
 def kind_of(name):
     """(cargo type, placement suffix) of a menu entry, e.g. FluidUnderSide -> ("Fluid", "UnderSide")."""
-    if name == "Walkway":
+    if name == "Walkway" or name in WALKWAY_LIKE:
         return None, None
     if "_" in name:  # pieces: Gantry_Fluid, Span_Freight
         return name.rsplit("_", 1)[1], None
@@ -212,18 +214,19 @@ def main():
     if not renders:
         raise SystemExit(f"no renders in {RENDERS}")
     plain_mean = {}
-    for cargo in ("Freight", "Fluid"):
-        if cargo in renders:
-            plain_mean[cargo] = mean_luminance(Image.open(renders[cargo]).convert("RGBA"))
+    for plain in ("Freight", "Fluid", "Walkway"):
+        if plain in renders:
+            plain_mean[plain] = mean_luminance(Image.open(renders[plain]).convert("RGBA"))
     for name, path in renders.items():
         image = Image.open(path).convert("RGBA")
         if image.size != (SIZE, SIZE):
             raise SystemExit(f"{path} is {image.size}, want {SIZE} x {SIZE}")
         cargo, placement = kind_of(name)
         note = ""
-        if placement in ("Under", "UnderSide") and cargo in plain_mean:
+        like = "Walkway" if name in WALKWAY_LIKE else cargo if placement in ("Under", "UnderSide") else None
+        if like in plain_mean:
             before = mean_luminance(image)
-            image, gamma = lift_darks(image, plain_mean[cargo])
+            image, gamma = lift_darks(image, plain_mean[like])
             note = f", darks lifted (gamma {gamma:.2f}, mean {before:.3f} -> {mean_luminance(image):.3f})"
         image = Image.alpha_composite(image, badges(cargo, placement))
         image.save(os.path.join(ICONS, f"Icon_{name}.png"), optimize=True)

@@ -343,8 +343,57 @@ namespace
 		}
 	}
 
+	/** PIECEVIEW: one line per piece as this machine shows it, by class and place (names differ between server and client): the
+	 * models shown, railings open, what it sits on. Tools/tests/compare_pieceviews.py compares a server's with a client's. */
+	TArray<FString> OSDevPieceViews(UWorld* World)
+	{
+		TArray<AOSStationPiece*> All;
+		if (const UOSPieceRegistry* Registry = UOSPieceRegistry::Get(World))
+		{
+			Registry->GetAll(All);
+		}
+		auto Where = [](const AActor* Actor)
+		{
+			return Actor ? FString::Printf(TEXT("%s %s"), *Actor->GetClass()->GetName(), *OSDevVec(Actor->GetActorLocation())) : FString(TEXT("nothing"));
+		};
+		TArray<FString> Lines;
+		for (const AOSStationPiece* Piece : All)
+		{
+			if (!IsValid(Piece))
+			{
+				continue;
+			}
+			TArray<FString> Shown;
+			TInlineComponentArray<UStaticMeshComponent*> Parts;
+			Piece->GetComponents(Parts);
+			for (const UStaticMeshComponent* Part : Parts)
+			{
+				if (Part && Part->GetVisibleFlag() && Part->GetStaticMesh())
+				{
+					Shown.Add(Part->GetStaticMesh()->GetName());
+				}
+			}
+			Shown.Sort();
+			Lines.Add(FString::Printf(TEXT("%s: shows %s; bridge open %d, back open %d; on %s; base %s"), *Where(Piece), *FString::Join(Shown, TEXT("+")),
+				Piece->IsBridgeOpen(), Piece->IsBackOpen(), *Where(Piece->GetParentPiece()), *Where(Piece->GetBase())));
+		}
+		Lines.Sort();
+		return Lines;
+	}
+
+	void OSDevReportPieceViews(UWorld* World)
+	{
+		const TArray<FString> Lines = OSDevPieceViews(World);
+		for (const FString& Line : Lines)
+		{
+			UE_LOG(LogOpenStations, Log, TEXT("[Dev] PIECEVIEW %s"), *Line);
+		}
+		UE_LOG(LogOpenStations, Log, TEXT("[Dev] PIECEVIEW DONE: %d piece(s)"), Lines.Num());
+	}
+
 	void OSDevStatus(UWorld* World, FOutputDevice& Ar)
 	{
+		OSDevReportPieceViews(World);
 		if (AOpenStationsSubsystem* Subsystem = AOpenStationsSubsystem::Get(World))
 		{
 			Subsystem->DescribeStatus(Ar);
@@ -894,6 +943,21 @@ namespace
 				Out.Point = Slot;
 				Out.Expected = Target;
 				Out.Approach = Slot - Target->GetActorLocation();
+				// Stairs on a station walkway: their slots are behind or beside the tower, and the nearest solid point is a railing
+				// or an edge the tower hides (dev189). Any part of the walkway will do: look down at its floor, from over it.
+				const bool bLink = SlotType == UOSAttach_WalkwayLinkSlot::StaticClass();
+				if (bLink || SlotType == UOSAttach_WalkwayStairsSlot::StaticClass())
+				{
+					const FTransform Frame = Target->GetActorTransform();
+					const FVector Local = Frame.InverseTransformPosition(Slot);
+					const double Side = Local.X < 0.0 ? -1.0 : 1.0;
+					Out.Point = Frame.TransformPosition(FVector(bLink ? Side * 200.0 : Local.X, 30.0, Local.Z));
+					Out.Approach = Frame.TransformVectorNoScale(FVector(-Side, 0.0, 0.0));
+					Out.bFromAbove = true;
+					Out.AboveOut = 700.0;   // not steeper: the camera swings forward with the pitch and the shot goes a metre wide (dev190)
+					Out.AboveHeight = 300.0;
+					return true;
+				}
 				// Nearest to a point 5 m above the slot: a walkway slot is at the gantry's foot, which is 1 m below the
 				// Station deck's surface, so the nearest point to the slot itself is hidden by the deck (showcase #10).
 				FVector Probe = Slot + FVector(0.0, 0.0, 500.0);
@@ -1362,6 +1426,139 @@ namespace
 				}, Prefix, 1.5f);
 			}), 0.02f, true);
 		}), 1.0f, false);
+	}
+
+	/**
+	 * WALK: the player walks from one place to another as a player does (forward on every frame), feet starting at From. With
+	 * bArrive they must pass To's distance with their feet within 30 cm of its height; without, something must stop them
+	 * within 80 cm of To, still at that height. Fails too if they fall 1.5 m below the lower end or drift 1 m sideways.
+	 */
+	void OSDevWalkTest(UWorld* World, const FString& Label, const FVector& From, const FVector& To, const bool bArrive, const float Seconds, TFunction<void()> Done)
+	{
+		APlayerController* Controller = World->GetFirstPlayerController();
+		AFGCharacterPlayer* Player = Controller ? Cast<AFGCharacterPlayer>(Controller->GetPawn()) : nullptr;
+		UFGCharacterMovementComponent* Movement = Player ? Cast<UFGCharacterMovementComponent>(Player->GetCharacterMovement()) : nullptr;
+		if (!Movement)
+		{
+			OSDevReport(*GLog, FString::Printf(TEXT("WALK %s FAIL: no player"), *Label));
+			Done();
+			return;
+		}
+		const FVector Way = (To - From).GetSafeNormal2D();
+		const double Distance = (To - From) | Way;
+		const double HalfHeight = Player->GetSimpleCollisionHalfHeight();
+		Player->TeleportTo(From + FVector(0.0, 0.0, HalfHeight + 5.0), Way.Rotation());
+		Controller->SetControlRotation(Way.Rotation());
+		Movement->SetMovementMode(MOVE_Falling);
+		struct FWalk { double Best = -1e9, FeetThere = 0.0, MinFeet = 1e9, MaxFeet = -1e9, MaxSide = 0.0; int32 Ticks = 0; FDelegateHandle Input; };
+		TSharedRef<FWalk> Walk = MakeShared<FWalk>();
+		TSharedRef<FTimerHandle> Handle = MakeShared<FTimerHandle>();
+		FTimerHandle Settle;
+		World->GetTimerManager().SetTimer(Settle, FTimerDelegate::CreateWeakLambda(World, [=]()
+		{
+			Walk->Input = FWorldDelegates::OnWorldPreActorTick.AddWeakLambda(World, [World, Player, Way](UWorld* Ticking, ELevelTick, float)
+			{
+				if (Ticking == World && IsValid(Player))
+				{
+					Player->AddMovementInput(Way, 1.0f);
+				}
+			});
+			World->GetTimerManager().SetTimer(*Handle, FTimerDelegate::CreateWeakLambda(World, [=]()
+			{
+				const bool bGone = !IsValid(Player);
+				if (!bGone)
+				{
+					const FVector Feet = Player->GetActorLocation() - FVector(0.0, 0.0, HalfHeight);
+					const FVector Moved = Feet - From;
+					const double Along = Moved | Way;
+					// Only the way there counts: past To they may walk on, off whatever comes next.
+					if (Walk->Best < Distance)
+					{
+						Walk->MinFeet = FMath::Min(Walk->MinFeet, Feet.Z);
+						Walk->MaxFeet = FMath::Max(Walk->MaxFeet, Feet.Z);
+						Walk->MaxSide = FMath::Max(Walk->MaxSide, (Moved - Way * Along).Size2D());
+						if (Along > Walk->Best)
+						{
+							Walk->Best = Along;
+							Walk->FeetThere = Feet.Z;
+						}
+					}
+				}
+				if (!bGone && ++Walk->Ticks < FMath::RoundToInt(Seconds * 50.f) && Walk->Best < Distance)
+				{
+					return;
+				}
+				// Clearing this timer destroys this lambda and everything it captured: copy what's needed first.
+				const TFunction<void()> Finish = Done;
+				UWorld* const Here = World;
+				const bool bReached = Walk->Best >= Distance;
+				const bool bThere = bArrive ? bReached : !bReached && Walk->Best >= Distance - 80.0;
+				const bool bLevel = FMath::Abs(Walk->FeetThere - To.Z) <= 30.0;
+				const bool bOn = Walk->MinFeet >= FMath::Min(From.Z, To.Z) - 150.0 && Walk->MaxSide <= 100.0;
+				const FString Line = FString::Printf(TEXT("WALK %s %s: %s %.0f of %.0f cm in %.1f s, feet there at %.0f (wanted %.0f), on the way %.0f..%.0f, up to %.0f cm sideways%s"),
+					*Label, !bGone && bThere && bLevel && bOn ? TEXT("PASS") : TEXT("FAIL"), bArrive ? TEXT("arrive") : TEXT("be stopped"), Walk->Best, Distance,
+					Walk->Ticks * 0.02f, Walk->FeetThere, To.Z, Walk->MinFeet, Walk->MaxFeet, Walk->MaxSide, bGone ? TEXT("; the player went away") : TEXT(""));
+				FWorldDelegates::OnWorldPreActorTick.Remove(Walk->Input);
+				Here->GetTimerManager().ClearTimer(*Handle);
+				OSDevReport(*GLog, Line);
+				Finish();
+			}), 0.02f, true);
+		}), 1.0f, false);
+	}
+
+	/** BRIDGE: a footbridge's kit set, whether its end railing shows, and that its walkway's railing is open. */
+	void OSDevReportBridge(const TCHAR* Label, const AFGBuildable* Built, const TCHAR* WantedKit, const bool bWantEnd)
+	{
+		const AOSStationPiece* Bridge = Cast<AOSStationPiece>(Built);
+		const AOSStationPiece* Walkway = Bridge ? Bridge->GetParentPiece() : nullptr;
+		FVector Tip = FVector::ZeroVector;
+		const bool bPass = Walkway && Walkway->GetKind() == EOSPieceKind::Walkway && Walkway->IsBridgeOpen() && Bridge->GetBridgeTip(Tip)
+			&& Bridge->GetAppliedKitTag() == FName(WantedKit) && Bridge->IsBeamEndShown() == bWantEnd;
+		OSDevReport(*GLog, FString::Printf(TEXT("BRIDGE %s %s: %s on %s, kit set %s (wanted %s), end railing %d (wanted %d), walkway open %d, ends at %s"), Label,
+			bPass ? TEXT("PASS") : TEXT("FAIL"), *GetNameSafe(Bridge), *GetNameSafe(Walkway), Bridge ? *Bridge->GetAppliedKitTag().ToString() : TEXT("-"), WantedKit,
+			Bridge ? Bridge->IsBeamEndShown() : -1, bWantEnd, Walkway ? Walkway->IsBridgeOpen() : -1, *OSDevVec(Tip)));
+	}
+
+	/** PIECESTATE: one line per gantry, walkway, footbridge, flight of stairs and span, the same before a save and after loading it
+	 * (reload_test.ps1 -Pieces compares them): kit set, half, end shown, railing open, what it sits on. */
+	void OSDevReportPieceStates(UWorld* World)
+	{
+		TArray<AOSStationPiece*> All;
+		if (const UOSPieceRegistry* Registry = UOSPieceRegistry::Get(World))
+		{
+			Registry->GetAll(All);
+		}
+		All.RemoveAll([](const AOSStationPiece* Piece) { return !IsValid(Piece); });
+		for (const AOSStationPiece* Piece : All)
+		{
+			OSDevReport(*GLog, FString::Printf(TEXT("PIECESTATE %s: %s, other half %d, end %d, open %d, back open %d, on %s, base %s"), *Piece->GetName(),
+				*Piece->GetAppliedKitTag().ToString(), Piece->IsFarHalf(), Piece->IsBeamEndShown(), Piece->IsBridgeOpen(), Piece->IsBackOpen(), *GetNameSafe(Piece->GetParentPiece()),
+				*GetNameSafe(Piece->GetBase())));
+		}
+		OSDevReport(*GLog, FString::Printf(TEXT("PIECESTATE DONE: %d piece(s)"), All.Num()));
+	}
+
+	/** TRAINHEIGHT: how high the game's rail vehicles stand over the track, for the room under a footbridge (base Z 906). */
+	void OSDevReportTrainHeights()
+	{
+		for (const TCHAR* Path : { TEXT("/Game/FactoryGame/Buildable/Vehicle/Train/Locomotive/BP_Locomotive.BP_Locomotive_C"),
+			TEXT("/Game/FactoryGame/Buildable/Vehicle/Train/Wagon/BP_FreightWagon.BP_FreightWagon_C") })
+		{
+			UClass* Class = LoadClass<AActor>(nullptr, Path);
+			const AActor* Default = Class ? GetDefault<AActor>(Class) : nullptr;
+			OSDevReport(*GLog, FString::Printf(TEXT("TRAINHEIGHT %s: %s"), Path, Default ? TEXT("found") : TEXT("missing")));
+			if (!Default)
+			{
+				continue;
+			}
+			TInlineComponentArray<UMeshComponent*> Meshes(Default);
+			for (const UMeshComponent* Mesh : Meshes)
+			{
+				const FBox Box = Mesh->CalcBounds(Mesh->GetRelativeTransform()).GetBox();
+				OSDevReport(*GLog, FString::Printf(TEXT("TRAINHEIGHT %s: Z %.0f..%.0f, X %.0f..%.0f, Y %.0f..%.0f"), *Mesh->GetName(), Box.Min.Z, Box.Max.Z,
+					Box.Min.X, Box.Max.X, Box.Min.Y, Box.Max.Y));
+			}
+		}
 	}
 
 	/**
@@ -1918,6 +2115,180 @@ namespace
 				Kit == FName(TEXT("OSKit_C")) ? TEXT("PASS") : TEXT("FAIL"), *GetNameSafe(Piece), *Kit.ToString()));
 			OSDevClimbTest(World, *WideWalkway, 550.0, 10.0f, Next);
 		});
+		// Footbridges: level over the cargo base, stepped over chain A's station. Each is alone at first: end railing shown,
+		// and a player walking out over it is stopped there.
+		auto BridgeCheck = [&Step, World](const TCHAR* Label, TSharedRef<AFGBuildable*> Bridge, const TCHAR* Kit, const bool bWantEnd)
+		{
+			Step([World, Label, Bridge, Kit, bWantEnd](TFunction<void()> Next)
+			{
+				FTimerHandle Handle;
+				World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [Label, Bridge, Kit, bWantEnd, Next]()
+				{
+					OSDevReportBridge(Label, *Bridge, Kit, bWantEnd);
+					Next();
+				}), 1.0f, false);
+			});
+		};
+		// From the catwalk, 1 m behind the bridge's start, to its end; Beyond: how far past the end the walk goes.
+		auto BridgeWalk = [&Step, World](const TCHAR* Label, TSharedRef<AFGBuildable*> Bridge, const double Beyond, const double BeyondZ, const bool bArrive)
+		{
+			Step([World, Label, Bridge, Beyond, BeyondZ, bArrive](TFunction<void()> Next)
+			{
+				const AOSStationPiece* Piece = Cast<AOSStationPiece>(*Bridge);
+				FVector Tip;
+				if (!Piece || !Piece->GetBridgeTip(Tip))
+				{
+					OSDevReport(*GLog, FString::Printf(TEXT("WALK %s FAIL: no footbridge"), Label));
+					Next();
+					return;
+				}
+				const FVector Out = -Piece->GetActorQuat().GetAxisY();
+				OSDevWalkTest(World, Label, Piece->GetActorLocation() - Out * 100.0, Tip + Out * Beyond + FVector(0.0, 0.0, BeyondZ), bArrive, 12.0f, Next);
+			});
+		};
+		TSharedRef<AFGBuildable*> LevelBridge = MakeShared<AFGBuildable*>(nullptr);
+		TSharedRef<AFGBuildable*> StepBridge = MakeShared<AFGBuildable*>(nullptr);
+		Build(TEXT("Bridge"), OSDevSlotAim([WideWalkway]() { return *WideWalkway; }, UOSAttach_WalkwayBridgeSlot::StaticClass(), 0),
+			[LevelBridge](AFGBuildable* Built) { *LevelBridge = Built; });
+		BridgeCheck(TEXT("over a cargo base"), LevelBridge, TEXT("OSKit_C"), true);
+		BridgeWalk(TEXT("out over the level footbridge"), LevelBridge, 0.0, 0.0, false);
+		Build(TEXT("Bridge"), OSDevSlotAim([Walkway]() { return *Walkway; }, UOSAttach_WalkwayBridgeSlot::StaticClass(), 0),
+			[StepBridge](AFGBuildable* Built) { *StepBridge = Built; });
+		BridgeCheck(TEXT("over a station base"), StepBridge, TEXT("OSKit_S"), true);
+		BridgeWalk(TEXT("up the steps and out"), StepBridge, 0.0, 0.0, false);
+		Step([](TFunction<void()> Next) { OSDevReportTrainHeights(); Next(); });
+		// Stairs down to the deck, behind both halves of the pair. The way up is straight, to the landing's far railing; then to
+		// the side, onto the catwalk (stairs frame: the flight along +Y, the catwalk's back edge at X -435).
+		struct FLeg { const TCHAR* Name; FVector From, To; bool bArrive; };
+		auto LegWalks = [&Step, World](const TCHAR* Label, TSharedRef<AFGBuildable*> Stairs, const TArray<FLeg>& Legs)
+		{
+			for (const FLeg& Leg : Legs)
+			{
+				Step([World, Label, Stairs, Leg](TFunction<void()> Next)
+				{
+					const AOSStationPiece* Piece = Cast<AOSStationPiece>(*Stairs);
+					const FString Name = FString::Printf(TEXT("%s (%s)"), Leg.Name, Label);
+					if (!Piece || !Piece->GetParentPiece())
+					{
+						OSDevReport(*GLog, FString::Printf(TEXT("WALK %s FAIL: no stairs on a walkway"), *Name));
+						Next();
+						return;
+					}
+					const FTransform Frame = Piece->GetActorTransform();
+					OSDevWalkTest(World, Name, Frame.TransformPosition(Leg.From), Frame.TransformPosition(Leg.To), Leg.bArrive, 12.0f, Next);
+				});
+			}
+		};
+		const TArray<FLeg> DeckLegs = { { TEXT("up the stairs from the deck"), FVector(0.0, 1040.0, -691.0), FVector(0.0, -140.0, 0.0), false },
+			{ TEXT("from the landing onto the catwalk"), FVector(0.0, -100.0, 0.0), FVector(-520.0, -100.0, 0.0), true } };
+		TSharedRef<AFGBuildable*> Stairs = MakeShared<AFGBuildable*>(nullptr);
+		Build(TEXT("Stairs"), OSDevSlotAim([Walkway]() { return *Walkway; }, UOSAttach_WalkwayStairsSlot::StaticClass(), 0),
+			[Stairs](AFGBuildable* Built) { *Stairs = Built; });
+		LegWalks(TEXT("chain A's station"), Stairs, DeckLegs);
+		// Connecting stairs. LINK: whether the railing at their top shows; WALK: up to it, or past it onto the next walkway.
+		auto LinkCheck = [&Step, World](const TCHAR* Label, TSharedRef<AFGBuildable*> Link, const bool bWantEnd)
+		{
+			Step([World, Label, Link, bWantEnd](TFunction<void()> Next)
+			{
+				const AOSStationPiece* Piece = Cast<AOSStationPiece>(*Link);
+				const AOSStationPiece* Below = Piece ? Piece->GetParentPiece() : nullptr;
+				const bool bPass = Below && Below->GetKind() == EOSPieceKind::Walkway && Piece->IsBeamEndShown() == bWantEnd;
+				OSDevReport(*GLog, FString::Printf(TEXT("LINK %s %s: %s on %s, end railing %d (wanted %d)"), Label, bPass ? TEXT("PASS") : TEXT("FAIL"),
+					*GetNameSafe(Piece), *GetNameSafe(Below), Piece ? Piece->IsBeamEndShown() : -1, bWantEnd));
+				if (!bPass)
+				{
+					Next();
+					return;
+				}
+				const FTransform Frame = Piece->GetActorTransform();
+				OSDevWalkTest(World, FString::Printf(TEXT("up the connecting stairs (%s)"), Label), Frame.TransformPosition(FVector(0.0, 120.0, 0.0)),
+					Frame.TransformPosition(bWantEnd ? FVector(0.0, -700.0, 580.0) : FVector(0.0, -800.0, 600.0)), !bWantEnd, 12.0f, Next);
+			});
+		};
+		// On chain A's station, toward its freight base (+X): that has a crane gantry, whose narrow walkway doesn't reach.
+		TSharedRef<AFGBuildable*> LoneLink = MakeShared<AFGBuildable*>(nullptr);
+		Build(TEXT("Link"), OSDevSlotAim([Walkway]() { return *Walkway; }, UOSAttach_WalkwayLinkSlot::StaticClass(), -2),
+			[LoneLink](AFGBuildable* Built) { *LoneLink = Built; });
+		// On an empty base after chain B's last one, back (-X) to that one's wide walkway.
+		TSharedRef<AFGBuildable*> LinkBase = MakeShared<AFGBuildable*>(nullptr);
+		TSharedRef<AFGBuildable*> LinkGantry = MakeShared<AFGBuildable*>(nullptr);
+		TSharedRef<AFGBuildable*> LinkWalkway = MakeShared<AFGBuildable*>(nullptr);
+		TSharedRef<AFGBuildable*> Link = MakeShared<AFGBuildable*>(nullptr);
+		Build(TEXT("Empty"), OSDevAfterAim([ChainB]() { return ChainB->IsValidIndex(4) ? (*ChainB)[4] : nullptr; }), [LinkBase](AFGBuildable* Built) { *LinkBase = Built; });
+		Build(TEXT("Gantry_Station"), OSDevSlotAim([LinkBase]() { return *LinkBase; }, UOSAttach_BaseGantrySlot::StaticClass(), 0),
+			[LinkGantry](AFGBuildable* Built) { *LinkGantry = Built; });
+		Build(TEXT("Walkway"), OSDevSlotAim([LinkGantry]() { return *LinkGantry; }, UOSAttach_GantryTopSlot::StaticClass(), 0),
+			[LinkWalkway](AFGBuildable* Built) { *LinkWalkway = Built; });
+		Build(TEXT("Link"), OSDevSlotAim([LinkWalkway]() { return *LinkWalkway; }, UOSAttach_WalkwayLinkSlot::StaticClass(), -1),
+			[Link](AFGBuildable* Built) { *Link = Built; });
+		LinkCheck(TEXT("beside a crane gantry's walkway"), LoneLink, true);
+		LinkCheck(TEXT("to a fluid base's walkway"), Link, false);
+		// Ground stairs, behind that fluid base (ports below): up both flights, each to the railing of its landing, then onto the
+		// catwalk, whose back railing must be open. A walkway over side ports (chain B's base 2) must not offer them.
+		TSharedRef<AFGBuildable*> Ground = MakeShared<AFGBuildable*>(nullptr);
+		TSharedRef<AFGBuildable*> SideWalkway = MakeShared<AFGBuildable*>(nullptr);
+		Build(TEXT("Ground"), OSDevSlotAim([WideWalkway]() { return *WideWalkway; }, UOSAttach_WalkwayGroundSlot::StaticClass(), 0),
+			[Ground](AFGBuildable* Built) { *Ground = Built; });
+		Build(TEXT("Walkway"), OSDevSlotAim([World, ChainB]() -> AFGBuildable*
+		{
+			TArray<AOSStationPiece*> Gantries;
+			if (const UOSPieceRegistry* Registry = UOSPieceRegistry::Get(World); Registry && ChainB->IsValidIndex(2))
+			{
+				Registry->GetGantriesOn((*ChainB)[2], Gantries);
+			}
+			return Gantries.Num() > 0 ? Gantries[0] : nullptr;
+		}, UOSAttach_GantryTopSlot::StaticClass(), 0), [SideWalkway](AFGBuildable* Built) { *SideWalkway = Built; });
+		LegWalks(TEXT("behind a fluid base"), Ground, { { TEXT("up the ground stairs' lower flight"), FVector(200.0, -100.0, -1391.0), FVector(200.0, 1075.0, -695.5), false },
+			{ TEXT("up the ground stairs' upper flight"), FVector(0.0, 1035.0, -695.5), FVector(0.0, -140.0, 0.0), false },
+			{ TEXT("across the ground stairs' landing"), FVector(0.0, 1035.0, -695.5), FVector(250.0, 1035.0, -695.5), false },
+			{ TEXT("from the ground stairs onto the catwalk"), FVector(0.0, -100.0, 0.0), FVector(-260.0, -100.0, 0.0), true } });
+		Step([WideWalkway, SideWalkway](TFunction<void()> Next)
+		{
+			auto Offered = [](const AOSStationPiece* Piece)
+			{
+				int32 Count = 0;
+				TArray<const FFGAttachmentPoint*> Points;
+				if (Piece)
+				{
+					Piece->GetAttachmentPoints(Points);
+				}
+				for (const FFGAttachmentPoint* Point : Points)
+				{
+					Count += Point && Point->Type == UOSAttach_WalkwayGroundSlot::StaticClass() && Piece->IsPointActive(*Point) ? 1 : 0;
+				}
+				return Count;
+			};
+			const AOSStationPiece* Wide = Cast<AOSStationPiece>(*WideWalkway);
+			const AOSStationPiece* Side = Cast<AOSStationPiece>(*SideWalkway);
+			const bool bPass = Wide && Side && Offered(Wide) == 1 && Offered(Side) == 0 && Wide->IsBackOpen() && !Side->IsBackOpen();
+			OSDevReport(*GLog, FString::Printf(TEXT("GROUND %s: slots %d over ports below (wanted 1), %d over side ports (wanted 0); back railing open %d and %d"),
+				bPass ? TEXT("PASS") : TEXT("FAIL"), Offered(Wide), Offered(Side), Wide ? Wide->IsBackOpen() : -1, Side ? Side->IsBackOpen() : -1));
+			Next();
+		});
+		// The other half, from the mirrored station's walkway: the two meet, no end railings, and one can walk across and down
+		// onto the other catwalk (its edge is 8.3 m past the middle, 1.54 m lower than the deck).
+		bOn = bPair;
+		TSharedRef<AFGBuildable*> PairWalkway = MakeShared<AFGBuildable*>(nullptr);
+		TSharedRef<AFGBuildable*> PairBridge = MakeShared<AFGBuildable*>(nullptr);
+		Build(TEXT("Walkway"), OSDevSlotAim([World, Mirrored]() -> AFGBuildable*
+		{
+			TArray<AOSStationPiece*> Gantries;
+			if (const UOSPieceRegistry* Registry = UOSPieceRegistry::Get(World); Registry && *Mirrored)
+			{
+				Registry->GetGantriesOn(*Mirrored, Gantries);
+			}
+			return Gantries.Num() > 0 ? Gantries[0] : nullptr;
+		}, UOSAttach_GantryTopSlot::StaticClass(), 0), [PairWalkway](AFGBuildable* Built) { *PairWalkway = Built; });
+		Build(TEXT("Bridge"), OSDevSlotAim([PairWalkway]() { return *PairWalkway; }, UOSAttach_WalkwayBridgeSlot::StaticClass(), 0),
+			[PairBridge](AFGBuildable* Built) { *PairBridge = Built; });
+		BridgeCheck(TEXT("the pair's first half"), StepBridge, TEXT("OSKit_S"), false);
+		BridgeCheck(TEXT("the pair's second half"), PairBridge, TEXT("OSKit_S"), false);
+		BridgeWalk(TEXT("across the pair and down the other side"), StepBridge, 930.0, -154.0, true);
+		TSharedRef<AFGBuildable*> PairStairs = MakeShared<AFGBuildable*>(nullptr);
+		Build(TEXT("Stairs"), OSDevSlotAim([PairWalkway]() { return *PairWalkway; }, UOSAttach_WalkwayStairsSlot::StaticClass(), 0),
+			[PairStairs](AFGBuildable* Built) { *PairStairs = Built; });
+		LegWalks(TEXT("the mirrored station"), PairStairs, DeckLegs);
+		bOn = bGantry;
 		// Beam ends: hidden where a partner's beam meets (chain A's station) or a span continues it (freight, empty), shown on
 		// the lone fluid gantry only. The lone mirrored station's meets its free partner now (when partners were charged, the partner
 		// wasn't built when the player had no steel, and its beam end showed).
@@ -1992,6 +2363,32 @@ namespace
 		// The Fluid-style pair's join, and the lone Station Gantry's beam end next to it.
 		Shot(bPair, { ChainBAt + FVector(4800.0, -400.0, 1900.0), FVector(-1150.0, -650.0, 800.0) });
 		Shot(bPair, { ChainBAt + FVector(6400.0, -300.0, 1800.0), FVector(1000.0, -1100.0, 500.0) });
+		// Footbridges: the level one over the cargo base (from the track side, and its end from its other side), the pair over
+		// chain A's station (from between the towers along the track, its steps from the catwalk, and from below).
+		Shot(bGantry, { ChainBAt + FVector(6400.0, 0.0, 1420.0), FVector(-1300.0, -1300.0, 500.0) });
+		Shot(bGantry, { ChainBAt + FVector(6400.0, -300.0, 1420.0), FVector(520.0, -520.0, 200.0) });
+		Shot(bGantry, { ChainAt + FVector(0.0, -400.0, 900.0), FVector(-1700.0, -100.0, 350.0) });
+		Shot(bGantry, { ChainAt + FVector(0.0, 200.0, 900.0), FVector(330.0, 520.0, 260.0) });
+		Shot(bGantry, { ChainAt + FVector(0.0, 100.0, 880.0), FVector(-650.0, -500.0, -420.0) });
+		// The stairs behind chain A's station: whole, the foot, the landing from the catwalk's side, its corner from outside, from
+		// below; and those behind the mirrored station (its frame: X and Y negated about its track, 8 m behind chain A's).
+		Shot(bGantry, { ChainAt + FVector(150.0, 1080.0, 480.0), FVector(-950.0, 1350.0, 450.0) });
+		Shot(bGantry, { ChainAt + FVector(-340.0, 1180.0, 190.0), FVector(-330.0, 370.0, 130.0) });
+		Shot(bGantry, { ChainAt + FVector(600.0, 1060.0, 820.0), FVector(-380.0, -360.0, 330.0) });
+		Shot(bGantry, { ChainAt + FVector(660.0, 1080.0, 790.0), FVector(420.0, 520.0, 250.0) });
+		Shot(bGantry, { ChainAt + FVector(480.0, 1120.0, 640.0), FVector(-420.0, 560.0, -420.0) });
+		Shot(bPair, { ChainAt + FVector(-150.0, -1880.0, 480.0), FVector(950.0, -1350.0, 450.0) });
+		// Connecting stairs: up to the fluid base's walkway (from the track's side, and their top), and the one that ends at a railing.
+		Shot(bGantry, { ChainBAt + FVector(7400.0, 700.0, 1080.0), FVector(550.0, -1250.0, 450.0) });
+		Shot(bGantry, { ChainBAt + FVector(7180.0, 760.0, 1400.0), FVector(420.0, -330.0, 260.0) });
+		Shot(bGantry, { ChainAt + FVector(500.0, 720.0, 1080.0), FVector(-650.0, -1150.0, 450.0) });
+		// The wide walkway's floor from behind, either side of the tower (it had holes there).
+		Shot(bGantry, { ChainBAt + FVector(6900.0, 900.0, 1391.0), FVector(700.0, 900.0, 900.0) });
+		// Ground stairs: whole, from both ends; the landing halfway; the top, from outside.
+		Shot(bGantry, { ChainBAt + FVector(6500.0, 1450.0, 680.0), FVector(-1600.0, 1850.0, 1000.0) });
+		Shot(bGantry, { ChainBAt + FVector(6550.0, 1450.0, 680.0), FVector(1550.0, 1550.0, 220.0) });
+		Shot(bGantry, { ChainBAt + FVector(5980.0, 1520.0, 700.0), FVector(-580.0, 480.0, 300.0) });
+		Shot(bGantry, { ChainBAt + FVector(7060.0, 1380.0, 1400.0), FVector(-360.0, 370.0, 400.0) });
 		OSDevRunPlan(World, Plan);
 	}
 
@@ -3102,6 +3499,11 @@ namespace
 			{ TEXT("Span_Station"), -600.f, -300.f, 145.f }, { TEXT("Span_Station"), 0.f, -300.f, 72.f },
 			{ TEXT("Span_Freight"), 0.f, -300.f, 75.f }, { TEXT("Span_Fluid"), 0.f, -300.f, 75.f },
 			{ TEXT("Walkway_S"), 0.f, 0.f, 791.f }, { TEXT("Walkway_F"), 0.f, 0.f, 791.f }, { TEXT("Walkway_C"), 0.f, 0.f, 651.f }, { TEXT("Walkway_K"), 0.f, 450.f, 651.f },
+			{ TEXT("Walkway_S_Open"), 0.f, 0.f, 791.f }, { TEXT("Walkway_F_Open"), 0.f, 0.f, 791.f }, { TEXT("Walkway_C_Open"), 0.f, 0.f, 651.f },
+			{ TEXT("Bridge_S"), 0.f, -500.f, 154.f }, { TEXT("Bridge_S"), 0.f, -103.f, 77.f }, { TEXT("Bridge_C"), 0.f, -500.f, 0.f },
+			{ TEXT("Stairs"), 0.f, -100.f, 0.f }, { TEXT("Stairs"), -200.f, -100.f, 0.f }, { TEXT("Stairs"), -400.f, -100.f, 0.f }, { TEXT("Stairs"), 0.f, 480.f, -326.f },
+			{ TEXT("Link"), 0.f, -360.f, 310.f }, { TEXT("Ground"), 0.f, -100.f, 0.f }, { TEXT("Ground"), 100.f, 1035.f, -696.f },
+			{ TEXT("Walkway_C_Back"), 0.f, 0.f, 651.f }, { TEXT("Walkway_C_OpenBack"), 0.f, 0.f, 651.f },
 		};
 		// A straight walk along Y at this X, feet at Feet; Stop: where the capsule's front must stop (0: it must get through).
 		struct FWalk { const TCHAR* Mesh; float X, FromY, ToY, Feet, Stop; };
@@ -3110,6 +3512,9 @@ namespace
 			{ TEXT("Gantry_Fluid_S"), 0.f, 350.f, -350.f, 130.f, 0.f },
 			{ TEXT("Walkway_S"), 0.f, 60.f, -300.f, 795.f, -127.f }, { TEXT("Walkway_F"), 0.f, 60.f, -300.f, 795.f, -127.f },
 			{ TEXT("Walkway_C"), 0.f, 60.f, -300.f, 655.f, -127.f }, { TEXT("Walkway_K"), 0.f, 450.f, 150.f, 655.f, 338.f },
+			{ TEXT("Walkway_S_Open"), 0.f, 60.f, -300.f, 795.f, 0.f }, { TEXT("Walkway_F_Open"), 0.f, 60.f, -300.f, 795.f, 0.f },
+			{ TEXT("Walkway_C_Open"), 0.f, 60.f, -300.f, 655.f, 0.f }, { TEXT("Walkway_S_Open"), 300.f, 60.f, -300.f, 795.f, -127.f },
+			{ TEXT("Stairs"), 0.f, -60.f, -300.f, 5.f, -156.f },
 		};
 		constexpr float Radius = 40.f, HalfHeight = 88.f;
 		const FCollisionShape Capsule = FCollisionShape::MakeCapsule(Radius, HalfHeight);
@@ -3465,13 +3870,19 @@ namespace
 			State ? State->PlayerArray.Num() : 0, Pieces, Linked, KitC, KitS, KitK, *OSDevCountLights(World).Describe(), Bases, Loading, Unloading, LockWrong);
 	}
 
-	/** -OpenStationsClientWatch: every 5 s, logs the view when it changed (and every 60 s anyway). */
+	/** -OpenStationsClientWatch: every 5 s, logs the view when it changed (and every 60 s anyway), and the pieces (PIECEVIEW) when they did. */
 	void OSDevClientWatch(UWorld* World)
 	{
 		TSharedRef<TPair<FString, double>> Last = MakeShared<TPair<FString, double>>(FString(), 0.0);
+		TSharedRef<TArray<FString>> LastViews = MakeShared<TArray<FString>>();
 		FTimerHandle Handle;
-		World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [World, Last]()
+		World->GetTimerManager().SetTimer(Handle, FTimerDelegate::CreateWeakLambda(World, [World, Last, LastViews]()
 		{
+			if (OSDevPieceViews(World) != *LastViews)
+			{
+				*LastViews = OSDevPieceViews(World);
+				OSDevReportPieceViews(World);
+			}
 			const FString Now = OSDevViewState(World);
 			const double Time = FPlatformTime::Seconds();
 			if (Now != Last->Key || Time - Last->Value > 60.0)
@@ -3776,6 +4187,8 @@ namespace
 			Done();
 			return;
 		}
+		OSDevReportPieceStates(World);
+		OSDevReportPieceViews(World);
 		OSDevReport(*GLog, FString::Printf(TEXT("Showcase: saving as %s"), *SaveName));
 		Session->SaveGame(SaveName, FOnSaveGameComplete::CreateLambda([SaveName, Done](bool bSuccess, const FText& Error, void*)
 		{
@@ -3812,6 +4225,12 @@ namespace
 					for (AOSStationPiece* Piece : Pieces)
 					{
 						Want.Add(Piece);
+						TArray<AOSStationPiece*> OnPiece;   // a footbridge or stairs on a walkway
+						Registry->GetChildrenOf(Piece, OnPiece);
+						for (AOSStationPiece* Upper : OnPiece)
+						{
+							Want.Add(Upper);
+						}
 					}
 				}
 			}
@@ -5883,13 +6302,20 @@ namespace
 				{
 					TSharedRef<FOSDevPlan> Pieces = MakeShared<FOSDevPlan>();
 					TSharedRef<TMap<FString, AFGBuildable*>> PieceBuilt = MakeShared<TMap<FString, AFGBuildable*>>();
-					auto Piece = [World, Rig, Pieces, PieceBuilt](const TCHAR* Name, FOSDevAim Aim)
+					// Under: what the next pieces find it as; given: only built, no pictures.
+					auto Piece = [World, Rig, Pieces, PieceBuilt](const TCHAR* Name, FOSDevAim Aim, const TCHAR* Under = nullptr)
 					{
-						Pieces->Steps.Add([World, Rig, PieceBuilt, Name, Aim](TFunction<void()> Next)
+						Pieces->Steps.Add([World, Rig, PieceBuilt, Name, Aim, Under](TFunction<void()> Next)
 						{
 							OSDevSetPieceCost(World, Name, true);
-							OSDevGunBuild(World, OSDevFindPieceRecipe(Name), Name, Aim, [World, Rig, PieceBuilt, Name, Next](AFGBuildable* Made)
+							OSDevGunBuild(World, OSDevFindPieceRecipe(Name), Name, Aim, [World, Rig, PieceBuilt, Name, Under, Next](AFGBuildable* Made)
 							{
+								if (Under)
+								{
+									PieceBuilt->Add(Under, Made);
+									Next();
+									return;
+								}
 								FOSDevIconSubject Subject;
 								Subject.Name = Name;
 								if (Made)
@@ -5906,6 +6332,12 @@ namespace
 					Piece(TEXT("Gantry_Freight"), OSDevSlotAim(On(Built, TEXT("Freight")), UOSAttach_BaseGantrySlot::StaticClass(), 0));
 					Piece(TEXT("Gantry_Fluid"), OSDevSlotAim(On(Built, TEXT("Fluid")), UOSAttach_BaseGantrySlot::StaticClass(), 0));
 					Piece(TEXT("Walkway"), OSDevSlotAim(On(PieceBuilt, TEXT("Gantry_Station")), UOSAttach_GantryTopSlot::StaticClass(), 0));
+					Piece(TEXT("Bridge"), OSDevSlotAim(On(PieceBuilt, TEXT("Walkway")), UOSAttach_WalkwayBridgeSlot::StaticClass(), 0));
+					Piece(TEXT("Stairs"), OSDevSlotAim(On(PieceBuilt, TEXT("Walkway")), UOSAttach_WalkwayStairsSlot::StaticClass(), 0));
+					Piece(TEXT("Link"), OSDevSlotAim(On(PieceBuilt, TEXT("Walkway")), UOSAttach_WalkwayLinkSlot::StaticClass(), -2));
+					Piece(TEXT("Gantry_Station"), OSDevSlotAim(On(Built, TEXT("FreightBelow")), UOSAttach_BaseGantrySlot::StaticClass(), 0), TEXT("CargoGantry"));
+					Piece(TEXT("Walkway"), OSDevSlotAim(On(PieceBuilt, TEXT("CargoGantry")), UOSAttach_GantryTopSlot::StaticClass(), 0), TEXT("CargoWalkway"));
+					Piece(TEXT("Ground"), OSDevSlotAim(On(PieceBuilt, TEXT("CargoWalkway")), UOSAttach_WalkwayGroundSlot::StaticClass(), 0));
 					// The mod's own icon (Resources/Icon128.png): the over/under pair side by side, and the
 					// under-track base alone with the pair's camera (Mod_PairUnder: the mask make_icons.py brightens it by; its
 					// pit walls are a black material). Mirrored views put the camera on the under-track side, so nothing stands
@@ -6029,8 +6461,8 @@ namespace
 		{
 			Text += FString::Printf(TEXT(" %s %d"), *Size.Key, Size.Value);
 		}
-		// Six groups, and only the walkway without one.
-		const bool bPass = Foreign == 0 && Sizes.Num() == 7 && Sizes.FindRef(TEXT("none")) == 1;
+		// Six groups, and only the walkway, the footbridge and the three stairs without one.
+		const bool bPass = Foreign == 0 && Sizes.Num() == 7 && Sizes.FindRef(TEXT("none")) == 5;
 		OSDevReport(*GLog, FString::Printf(TEXT("BUILDMENU quick switch groups %s:%s; not ours %d"), bPass ? TEXT("PASS") : TEXT("FAIL"), *Text, Foreign));
 	}
 
@@ -6626,6 +7058,7 @@ namespace
 			OSDevReport(*GLog, FString::Printf(TEXT("RELOAD %s %s: %d vertical belt port(s), %d with exactly one hole, %d lift(s) connected, %d snapped to the port's hole"),
 				*It->GetName(), bPass ? TEXT("PASS") : TEXT("FAIL"), Vertical, OneHole, Lifts, Snapped));
 		}
+		OSDevReportPieceStates(World);
 		OSDevReport(*GLog, FString::Printf(TEXT("RELOAD DONE: %d of %d bases passed; %d port hole(s) in the world, %d without a port"), Passed, Checked, AllHoles, Orphans));
 		UE_LOG(LogOpenStations, Log, TEXT("OPENSTATIONS RELOAD DONE"));
 	}

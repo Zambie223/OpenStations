@@ -67,8 +67,10 @@ namespace
 	 * One piece of a vanilla mesh. In the vanilla mesh's frame, triangles with every corner in a drop box (or, if there are
 	 * keep boxes, without every corner in one of them) and triangles whose centroid lies in an exclude box are
 	 * dropped, the carve boxes are cut out exactly, and the rest are clipped by the cuts. Then, in this order: + Shift;
+	 * slanted along X (Z += SlantX * X; upright faces stay upright); QuarterTurns times 90 degrees about Z (-1 or 1);
 	 * turned 180 degrees about Z (bTurn: x and y negated; a turn, not a mirror, so decals still read right); X scaled by
-	 * ScaleX; Y mirrored (bMirrorY). The mesh's collision boxes go the same way (CutBoxes).
+	 * ScaleX; Y mirrored (bMirrorY). The mesh's collision boxes go the same way (CutBoxes), but for the slant and the quarter
+	 * turns: a recipe with those needs OwnBoxes.
 	 */
 	struct FSlicePart
 	{
@@ -79,6 +81,8 @@ namespace
 		TArray<FSliceBox> DropInside;
 		TArray<FSliceBox> KeepInside;
 		FVector3f Shift = FVector3f::ZeroVector;
+		float SlantX = 0.f;
+		int32 QuarterTurns = 0;
 		bool bTurn = false;
 		float ScaleX = 1.f;
 		bool bMirrorY = false;
@@ -298,15 +302,22 @@ namespace
 	constexpr float BackLadderX = -606.f;
 	constexpr float BackLadderGap = 48.f;
 	constexpr float BackRailShiftY = 1383.f;
+	/** Where the ground stairs' landing joins (GroundStairsRecipe: its railings stand at base X 630 and 760). */
+	constexpr float BackOpeningX0 = 627.f, BackOpeningX1 = 763.f;
 
 	/** The stretches of the back railing between and beside the ladders' gaps (X from, to). */
-	TArray<FVector2f> BackRailRuns(const bool bBothEnds)
+	TArray<FVector2f> BackRailRuns(const bool bBothEnds, const bool bOpenBack = false)
 	{
 		TArray<FVector2f> Runs = { FVector2f(-800.f, BackLadderX - BackLadderGap) };
 		if (bBothEnds)
 		{
 			Runs.Add(FVector2f(BackLadderX + BackLadderGap, -BackLadderX - BackLadderGap));
 			Runs.Add(FVector2f(-BackLadderX + BackLadderGap, 800.f));
+		}
+		else if (bOpenBack)
+		{
+			Runs.Add(FVector2f(BackLadderX + BackLadderGap, BackOpeningX0));
+			Runs.Add(FVector2f(BackOpeningX1, 800.f));
 		}
 		else
 		{
@@ -318,9 +329,9 @@ namespace
 	/** The cargo catwalks' back railing: the catwalk's railing (vanilla Y -931..-811, above its floor top Z 790.9: the
 	 * floor under it is the main strip's, and a second copy z-fought), not turned, on the back edge (vanilla Y -811 lands on
 	 * base Y 1295), in parts either side of the ladders' gaps. */
-	void AddBackRail(FSliceRecipe& Recipe, const float ShiftZ, const bool bBothEnds)
+	void AddBackRail(FSliceRecipe& Recipe, const float ShiftZ, const bool bBothEnds, const bool bOpenBack = false)
 	{
-		for (const FVector2f& Run : BackRailRuns(bBothEnds))
+		for (const FVector2f& Run : BackRailRuns(bBothEnds, bOpenBack))
 		{
 			FSlicePart& Rail = Recipe.Parts.AddDefaulted_GetRef();
 			Rail.Source = SrcStation;
@@ -339,19 +350,26 @@ namespace
 	}
 
 	/** The back railing (AddBackRail), either side of the ladders' gaps. */
-	void AddBackRailBoxes(FSliceRecipe& Recipe, const float ShiftZ, const bool bBothEnds)
+	void AddBackRailBoxes(FSliceRecipe& Recipe, const float ShiftZ, const bool bBothEnds, const bool bOpenBack = false)
 	{
-		for (const FVector2f& Run : BackRailRuns(bBothEnds))
+		for (const FVector2f& Run : BackRailRuns(bBothEnds, bOpenBack))
 		{
 			Recipe.OwnBoxes.Add(MakeBox(Run.X, Run.Y, RailY0 + BackRailShiftY, RailY1 + BackRailShiftY, FloorTop + ShiftZ, RailTop + ShiftZ));
 		}
 	}
 
+	/** The catwalk's back edge, turned, in the walkway's frame: at Y 144, but beside the tower (X from, to) the floor goes on to
+	 * where it is cut from the tower (CatwalkEdgeY). Not turned: X the other way round. */
+	constexpr float CatwalkFrontY = -171.f;   // its edge beam's outer face
+	constexpr float CatwalkBackY = 144.f, CatwalkTowerX0 = -527.f, CatwalkTowerX1 = 85.f, CatwalkTowerY = 279.f;
+
 	/** Walkway: the tower's catwalk with its railing and, on station bases, ladder (station mesh) in the walkway's frame (its
 	 * pivot is 3.72 m from the gantry's, toward the track). On cargo bases it is raised 6 m, over the container's path, and reaches out to
 	 * the base's back wall (base Y 1009..1315, around the gantry's column), where the ladder from the ground arrives: two
-	 * floor-only strips of the catwalk (vanilla Y -1131..-931 and -1131..-1025, inside its railing) and the back railing. */
-	FSliceRecipe WalkwayRecipe(const TCHAR* Name, const bool bCargo)
+	 * floor-only strips of the catwalk (vanilla Y -1131..-931 and -1131..-1018, inside its railing), plain floor where the
+	 * catwalk's own ends short of them, either side of the tower (CatwalkBackY), and the back railing
+	 * (bOpenBack: with an opening for the ground stairs). */
+	FSliceRecipe WalkwayRecipe(const TCHAR* Name, const bool bCargo, const bool bOpenBack = false)
 	{
 		FSliceRecipe Recipe;
 		Recipe.Name = Name;
@@ -363,9 +381,18 @@ namespace
 		{
 			Recipe.Parts.Add(Turned(SrcStation, { { 1, true, -1131.f }, { 1, false, -931.f }, { 2, true, 300.f }, { 2, false, 1450.f } }, {},
 				FVector3f(0.f, TowerY - 372.f - 465.f, ShiftZ), 1.f));   // base Y 1115..1315
-			Recipe.Parts.Add(Turned(SrcStation, { { 1, true, -1131.f }, { 1, false, -1025.f }, { 2, true, 300.f }, { 2, false, 1450.f } }, {},
-				FVector3f(0.f, 739.f, ShiftZ), 1.f));                    // base Y 1009..1115
-			AddBackRail(Recipe, ShiftZ, false);
+			Recipe.Parts.Add(Turned(SrcStation, { { 1, true, -1131.f }, { 1, false, -1018.f }, { 2, true, 300.f }, { 2, false, 1450.f } }, {},
+				FVector3f(0.f, 739.f, ShiftZ), 1.f));                    // base Y 1002..1115
+			for (const FVector2f& Side : { FVector2f(-800.f, CatwalkTowerX0 + 1.f), FVector2f(CatwalkTowerX1 - 2.f, 800.f) })
+			{
+				for (const float ShiftY : { 754.f, 684.f })   // walkway Y 140..210 and 210..280
+				{
+					Recipe.Parts.Add(Turned(SrcStation, { { 0, true, -Side.Y }, { 0, false, -Side.X }, { 1, true, -964.f }, { 1, false, -894.f },
+						{ 2, true, 752.f }, { 2, false, 791.5f } }, {}, FVector3f(0.f, ShiftY, ShiftZ), 1.f));
+					Recipe.Parts.Last().DropInside.Add(MakeBox(-Big, Big, -1105.f, -871.f, 690.f, 755.95f));   // the duct under the slab
+				}
+			}
+			AddBackRail(Recipe, ShiftZ, false, bOpenBack);
 			// No ladder here: vanilla's would end on the box's roof (the way up is the one at the back). Its hatch (the hole and
 			// its rim, vanilla X 345..479, Y -1265..-1103) is cut out and filled with the same floor from beside it.
 			const float X0 = 344.f, X1 = 480.f, From = -139.f, Y0 = -1270.f, Y1 = -1100.f, Z0 = 740.f, Z1 = 900.f;
@@ -373,9 +400,9 @@ namespace
 			Recipe.Parts[0].Carves.Add(MakeBox(X0, X1, Y0, Y1, Z0, Z1));
 			Recipe.Parts.Add(Turned(SrcStation, { { 0, true, X0 + From }, { 0, false, X1 + From }, { 1, true, Y0 }, { 1, false, Y1 }, { 2, true, Z0 }, { 2, false, Z1 } }, {},
 				FVector3f(-From, TowerY - 372.f, ShiftZ), 1.f));
-			Recipe.OwnBoxes.Add(MakeBox(-800.f, 800.f, -180.f, 592.f, 740.f + ShiftZ, FloorTop + ShiftZ));   // the floor
+			Recipe.OwnBoxes.Add(MakeBox(-800.f, 800.f, CatwalkFrontY, 592.f, 740.f + ShiftZ, FloorTop + ShiftZ));   // the floor
 			AddRailBox(Recipe, TowerY - 372.f, ShiftZ);
-			AddBackRailBoxes(Recipe, ShiftZ, false);
+			AddBackRailBoxes(Recipe, ShiftZ, false, bOpenBack);
 			return Recipe;
 		}
 		// The ladder's foot, down to the deck (LadderFootBox).
@@ -384,11 +411,13 @@ namespace
 		// The catwalk floor, with the hatch the ladder comes up through (create_assets.py WALKWAY_LADDERS: the ladder box at
 		// X -410, Y 211, its wall toward +Y; a climber's capsule is 40 cm). One solid box roofed the ladder over: the
 		// climber's head hit it at U +280 beside the visible opening (dev89, with the backstop holding them on the line).
-		const float FloorY1 = 284.f, FloorZ0 = 740.f, FloorZ1 = FloorTop;
+		const float FloorZ0 = 740.f, FloorZ1 = FloorTop;
 		const float HatchX0 = -467.f, HatchX1 = -354.f, HatchY0 = 129.f;   // the vanilla catwalk's own opening (dev90 log)
-		Recipe.OwnBoxes.Add(MakeBox(-800.f, HatchX0, -180.f, FloorY1, FloorZ0, FloorZ1));
-		Recipe.OwnBoxes.Add(MakeBox(HatchX1, 800.f, -180.f, FloorY1, FloorZ0, FloorZ1));
-		Recipe.OwnBoxes.Add(MakeBox(HatchX0, HatchX1, -180.f, HatchY0, FloorZ0, FloorZ1));
+		Recipe.OwnBoxes.Add(MakeBox(-800.f, HatchX0, CatwalkFrontY, CatwalkBackY, FloorZ0, FloorZ1));
+		Recipe.OwnBoxes.Add(MakeBox(HatchX1, 800.f, CatwalkFrontY, CatwalkBackY, FloorZ0, FloorZ1));
+		Recipe.OwnBoxes.Add(MakeBox(CatwalkTowerX0, HatchX0, CatwalkBackY, CatwalkTowerY, FloorZ0, FloorZ1));
+		Recipe.OwnBoxes.Add(MakeBox(HatchX1, CatwalkTowerX1, CatwalkBackY, CatwalkTowerY, FloorZ0, FloorZ1));
+		Recipe.OwnBoxes.Add(MakeBox(HatchX0, HatchX1, CatwalkFrontY, HatchY0, FloorZ0, FloorZ1));
 		AddRailBox(Recipe, TowerY - 372.f, ShiftZ);
 		return Recipe;
 	}
@@ -424,9 +453,497 @@ namespace
 		Strip.Append(Height);
 		Recipe.Parts.Add(Turned(SrcStation, MoveTemp(Strip), {}, FVector3f(0.f, TowerY - 372.f - 465.f, ShiftZ), 1.f));
 		AddBackRail(Recipe, ShiftZ, true);
-		Recipe.OwnBoxes.Add(MakeBox(-800.f, 800.f, 272.f, 592.f, 740.f + ShiftZ, FloorTop + ShiftZ));   // the floor, base Y 995..1315
+		Recipe.OwnBoxes.Add(MakeBox(-800.f, 800.f, CatwalkFrontY + 465.f, 592.f, 740.f + ShiftZ, FloorTop + ShiftZ));   // the floor, base Y 1017..1315
 		AddRailBox(Recipe, TowerY - 372.f - 465.f, ShiftZ);
 		AddBackRailBoxes(Recipe, ShiftZ, true);
+		return Recipe;
+	}
+
+	// ---- Footbridge: from a walkway's front over the track to the pair midpoint (base Y -400) ----
+	// Piece frame: the origin on the catwalk's front edge at floor height, +Y back at the catwalk. All of it is the station's
+	// catwalk: two strips of it, quarter-turned, back to back with their railings outward, make a 2 m wide deck; its edge beam
+	// across, the steps; the same strips slanted, the stringers. Measured on the vanilla catwalk (its -Y one): floor top Z
+	// 790.9, the floor a closed slab down to 755.8; edge beam Y -863..-833.3, Z 752.8..790.9, its top flat to -858; railing
+	// posts X 3 + 110.17 k, each 10.6 cm wide, around Y -868. Under the slab hang a duct (Z 705..755.8) and, at X 110..335, a
+	// tray that leaves the edge beam open: floors are cut from elsewhere along it.
+	constexpr float BridgeHalfWidth = 135.f, BridgeRailX0 = 91.f, BridgeRailX1 = 107.f, BridgeOpening = 100.f;
+	constexpr float BridgeReachS = 829.f, BridgeReachC = 952.f;   // the walkway's front edge is at base Y 429 (S, F) or 552 (C)
+	constexpr float BridgeRailStart = 37.f;                       // meets the catwalk's own railing
+	constexpr int32 BridgeSteps = 8;
+	constexpr float BridgeRise = 154.f, BridgeRun = 29.5f;        // station bases: up over a tank car, 8 x 19.25 cm
+	constexpr float BridgeEdgeY = -833.f, BridgeMiddleY = -968.f; // vanilla Y: the catwalk's edge, and the bridge's middle line
+
+	/** What a strip of the catwalk for a footbridge or stairs is cut to: vanilla Y from YLow to the edge (or YHigh), and Z. */
+	struct FBridgeSection { float YLow, ZLow, ZHigh, YHigh = BridgeEdgeY; };
+	constexpr FBridgeSection BridgeFloor = { BridgeMiddleY, 752.f, 791.5f }, BridgeBeam = { -864.f, 752.f, 791.5f };
+	constexpr FBridgeSection BridgeUnderside = { BridgeMiddleY, 752.f, 757.f }, BridgeRail = { -900.f, 791.5f, 1000.f };
+
+	/** One side's strip (Side: -1 for -X, 1 for +X) of a flight or deck whose edges are at X +-HalfWidth, from piece Y Near to Far.
+	 * ShiftX places it along the catwalk; the other arguments: AddBridgeStrips. */
+	void AddSideStrip(FSliceRecipe& Recipe, const int32 Side, const float HalfWidth, const FBridgeSection& Section, const float Near, const float Far,
+		const float Z, const float Slope, const float ShiftX)
+	{
+		FSlicePart& Part = Recipe.Parts.AddDefaulted_GetRef();
+		Part.Source = SrcStation;
+		// The quarter turn maps a vanilla (shifted) X onto piece Y as Side * X.
+		Part.Cuts = { { 0, true, (Side < 0 ? -Near : Far) - ShiftX }, { 0, false, (Side < 0 ? -Far : Near) - ShiftX },
+			{ 1, true, Section.YLow }, { 1, false, Section.YHigh }, { 2, true, Section.ZLow }, { 2, false, Section.ZHigh } };
+		Part.DropInside.Add(MakeBox(-Big, Big, -1105.f, -871.f, 690.f, 755.95f));   // the duct under the slab
+		Part.Shift = FVector3f(ShiftX, HalfWidth - BridgeEdgeY, Z - FloorTop);
+		Part.SlantX = Side < 0 ? Slope : -Slope;
+		Part.QuarterTurns = Side;
+	}
+
+	/** AddSideStrip's ShiftX for a strip with a railing: vanilla's post number Post stands at piece Y Phase. */
+	float PostShiftX(const int32 Side, const float Phase, const int32 Post)
+	{
+		const float At = 3.f + 110.17f * float(Post) + 6.f * float(Side);
+		return Side < 0 ? -Phase - At : Phase - At;
+	}
+
+	/** Both sides' strip from piece Y Near to Far (further from the catwalk, so lower), floor top at Z where Y is 0; Slope: how
+	 * much it gains per cm away from the catwalk. A railing post of vanilla's (number PostLeft on the -X side, PostRight on
+	 * the other) stands with its near face at Y Phase, so floors and railings with the same Phase keep the posts' feet whole. */
+	void AddBridgeStrips(FSliceRecipe& Recipe, const FBridgeSection& Section, const float Near, const float Far, const float Z, const float Slope,
+		const float Phase, const int32 PostLeft, const int32 PostRight)
+	{
+		for (const int32 Side : { -1, 1 })
+		{
+			AddSideStrip(Recipe, Side, BridgeHalfWidth, Section, Near, Far, Z, Slope, PostShiftX(Side, Phase, Side < 0 ? PostLeft : PostRight));
+		}
+	}
+
+	/** A step: the edge beam across the flight (its top Under..791.5 from TreadLow on) with its finished face at piece Y FaceY, top
+	 * at Z; below it that face alone, down behind the step before. */
+	void AddBridgeStep(FSliceRecipe& Recipe, const float FaceY, const float Z, const float FaceLow, const float HalfWidth = 106.f,
+		const float TreadLow = -863.f, const float Under = 775.f)
+	{
+		for (const FBridgeSection& Section : { FBridgeSection{ TreadLow, Under, 791.5f }, FBridgeSection{ -836.f, FaceLow, Under } })
+		{
+			FSlicePart& Part = Recipe.Parts.AddDefaulted_GetRef();
+			Part.Source = SrcStation;
+			Part.Cuts = { { 0, true, -HalfWidth }, { 0, false, HalfWidth }, { 1, true, Section.YLow }, { 1, false, BridgeEdgeY }, { 2, true, Section.ZLow }, { 2, false, Section.ZHigh } };
+			Part.Shift = FVector3f(0.f, 833.3f + FaceY, Z - FloorTop);
+		}
+	}
+
+	/** Collision of a stretch of footbridge, floor top at Z: the floor and both railings. */
+	void AddBridgeBoxes(FSliceRecipe& Recipe, const float Near, const float Far, const float Z)
+	{
+		Recipe.OwnBoxes.Add(MakeBox(-BridgeHalfWidth, BridgeHalfWidth, Far, Near, Z - 38.f, Z));
+		Recipe.OwnBoxes.Add(MakeBox(-BridgeRailX1, -BridgeRailX0, Far, Near, Z, Z + RailTop - FloorTop));
+		Recipe.OwnBoxes.Add(MakeBox(BridgeRailX0, BridgeRailX1, Far, Near, Z, Z + RailTop - FloorTop));
+	}
+
+	/** bCargo: level (freight and fluid bases, 6 m higher). Else steps up over the train first. */
+	FSliceRecipe BridgeRecipe(const TCHAR* Name, const bool bCargo)
+	{
+		FSliceRecipe Recipe;
+		Recipe.Name = Name;
+		if (bCargo)
+		{
+			constexpr float Joint = -700.f;   // one stretch of the catwalk clear of the tray isn't long enough
+			AddBridgeStrips(Recipe, BridgeFloor, 0.f, Joint, 0.f, 0.f, BridgeRailStart, -7, 0);
+			AddBridgeStrips(Recipe, BridgeFloor, Joint, -BridgeReachC, 0.f, 0.f, BridgeRailStart, -13, 7);
+			AddBridgeStrips(Recipe, BridgeRail, BridgeRailStart, -BridgeReachC, 0.f, 0.f, BridgeRailStart, -2, 2);
+			AddBridgeBoxes(Recipe, 0.f, -BridgeReachC, 0.f);
+		}
+		else
+		{
+			constexpr float Step = BridgeRise / BridgeSteps, Slope = Step / BridgeRun;
+			constexpr float Top = -BridgeRun * (BridgeSteps - 1);   // the last step is the deck's own edge
+			constexpr float Floor = Top - 24.f;                     // the last step's tread covers the deck up to here
+			for (int32 Index = 0; Index < BridgeSteps; ++Index)
+			{
+				AddBridgeStep(Recipe, -BridgeRun * Index, Step * (Index + 1), Index == 0 ? 755.f : 764.f);
+				AddBridgeBoxes(Recipe, -BridgeRun * Index, Index == BridgeSteps - 1 ? -BridgeReachS : -BridgeRun * (Index + 1), Step * (Index + 1));
+			}
+			AddBridgeStrips(Recipe, BridgeUnderside, 30.f, Floor, Step, Slope, 30.f, -7, 0);
+			AddBridgeStrips(Recipe, BridgeBeam, 30.f, Top, Step, Slope, 30.f, -7, 0);
+			AddBridgeStrips(Recipe, BridgeRail, BridgeRailStart, Top, Step, Slope, BridgeRailStart, -2, 2);
+			AddBridgeStrips(Recipe, BridgeBeam, Top, Floor, BridgeRise, 0.f, Top, -7, 0);
+			AddBridgeStrips(Recipe, BridgeFloor, Floor, -BridgeReachS, BridgeRise, 0.f, Top, -7, 0);
+			AddBridgeStrips(Recipe, BridgeRail, Top, -BridgeReachS, BridgeRise, 0.f, Top, -2, 2);
+		}
+		// The railings' first stretch, over the catwalk's edge.
+		Recipe.OwnBoxes.Add(MakeBox(-BridgeRailX1, -BridgeRailX0, 0.f, BridgeRailStart, 0.f, RailTop - FloorTop));
+		Recipe.OwnBoxes.Add(MakeBox(BridgeRailX0, BridgeRailX1, 0.f, BridgeRailStart, 0.f, RailTop - FloorTop));
+		return Recipe;
+	}
+
+	/** The end of a footbridge no other one meets (or of connecting stairs that lead nowhere): the edge beam and a length of
+	 * railing across it, and the beam's face on both sides. Origin at the end of the deck, floor height. */
+	FSliceRecipe BridgeEndRecipe(const TCHAR* Name, const float HalfWidth)
+	{
+		FSliceRecipe Recipe;
+		Recipe.Name = Name;
+		constexpr float Along = 5.f * 110.17f;   // five posts along from the middle one, clear of the tray
+		constexpr float Depth = 21.5f;
+		auto Across = [&Recipe](const float To, const float YLow, const float ZLow, const float ZHigh, const float ShiftY)
+		{
+			Recipe.Parts.Add(Turned(SrcStation, { { 0, true, -To - Along }, { 0, false, To - Along }, { 1, true, YLow }, { 1, false, BridgeEdgeY },
+				{ 2, true, ZLow }, { 2, false, ZHigh } }, {}, FVector3f(Along, ShiftY, -FloorTop), 1.f));
+		};
+		Across(HalfWidth, -833.f - Depth, 752.f, 791.5f, 833.f + Depth);
+		Across(HalfWidth - (BridgeHalfWidth - BridgeOpening), -900.f, 791.5f, 1000.f, 870.f);
+		for (const int32 Side : { -1, 1 })
+		{
+			FSlicePart& Part = Recipe.Parts.AddDefaulted_GetRef();
+			Part.Source = SrcStation;
+			Part.Cuts = { { 0, true, 0.f }, { 0, false, Depth }, { 1, true, -836.f }, { 1, false, BridgeEdgeY }, { 2, true, 752.f }, { 2, false, 791.5f } };
+			Part.Shift = FVector3f(Side < 0 ? 0.f : -Depth, 833.3f + HalfWidth - 0.2f, -FloorTop);
+			Part.QuarterTurns = Side;
+		}
+		const float RailTo = HalfWidth - (BridgeHalfWidth - BridgeRailX1);
+		Recipe.OwnBoxes.Add(MakeBox(-HalfWidth, HalfWidth, -Depth, 0.f, -38.f, 0.f));
+		Recipe.OwnBoxes.Add(MakeBox(-RailTo, RailTo, -10.f, 6.f, 0.f, RailTop - FloorTop));
+		return Recipe;
+	}
+
+	// ---- Stairs: from a station gantry's walkway down to its base's deck ----
+	// Piece frame: the origin at the top of the flight, on its middle line, at floor height; +Y down the flight (along the base,
+	// toward its -X end), -X the way to the catwalk. The landing is clear of both halves' towers (base X 575..775), so one model
+	// does for a pair's two gantries. The flight passes over the station's name sign, whose outlet ends at base Z 515, and
+	// stands behind the gantry's foot (base Y 1075 at most) with its outer edge over the start of the deck's sloped side
+	// (from base Y 1200). Cut from the same catwalk as the footbridge; floors come from the plain middle of its slab.
+	constexpr float StairsHalfWidth = 100.f, StairsInner = 69.f;                       // to the outside and the inside of the edge beams
+	constexpr float StairsLanding = 200.f, StairsReach = 444.f;                        // the landing: Y 0..-200, X -444 (walkway Y 135)..100
+	constexpr int32 StairsSteps = 36;
+	constexpr float StairsRun = 27.f, StairsDrop = 691.f;                              // floor base Z 791, deck 100
+	constexpr float StairsFootY = StairsRun * (StairsSteps - 1);                       // the first step's face
+	constexpr float StairsRailX0 = StairsHalfWidth - 44.f, StairsRailX1 = StairsHalfWidth - 28.f;  // as BridgeRailX0/X1, from the edge
+	constexpr float BeamBevel = 5.7f;                                                  // of the edge beam's long edges
+	constexpr FBridgeSection BeamFace = { -836.f, 752.f, 791.5f };                     // the edge beam's outer face alone
+	constexpr FBridgeSection StairsPostFeet = { -880.f, 787.7f, 791.5f, -864.f };      // a post from the slab up to BridgeRail
+
+	/** ShiftX that puts the far end of a strip at vanilla X 100: clear of the tray, for up to 895 cm. */
+	float ClearShiftX(const float End) { return End - 100.f; }
+
+	/** AddAcrossStrip's ShiftX that puts the end of vanilla's railing (X -790) at piece X At. */
+	float RailEndShiftX(const float At, const bool bBack) { return bBack ? -At - 790.f : At + 790.f; }
+
+	/** A strip along X, from X0 to X1, with its edge (Section.YHigh) at piece Y Edge facing +Y; bBack: facing -Y. */
+	void AddAcrossStrip(FSliceRecipe& Recipe, const FBridgeSection& Section, const float Edge, const bool bBack, const float X0, const float X1,
+		const float Z = 0.f, const TOptional<float> RailShiftX = TOptional<float>())
+	{
+		const float From = bBack ? -X1 : X0, To = bBack ? -X0 : X1;
+		const float ShiftX = RailShiftX.Get(ClearShiftX(To));
+		FSlicePart& Part = Recipe.Parts.AddDefaulted_GetRef();
+		Part.Source = SrcStation;
+		Part.Cuts = { { 0, true, From - ShiftX }, { 0, false, To - ShiftX }, { 1, true, Section.YLow }, { 1, false, Section.YHigh },
+			{ 2, true, Section.ZLow }, { 2, false, Section.ZHigh } };
+		Part.DropInside.Add(MakeBox(-Big, Big, -1105.f, -871.f, 690.f, 755.95f));   // the duct under the slab
+		Part.Shift = FVector3f(ShiftX, (bBack ? -Edge : Edge) - Section.YHigh, Z - FloorTop);
+		Part.bTurn = bBack;
+	}
+
+	/** The edge beam's outer face alone, on one side (at X Side * At) from Y Near to Far, to close a beam's cut end. */
+	void AddSideCap(FSliceRecipe& Recipe, const int32 Side, const float At, const float Near, const float Far, const float Z)
+	{
+		FSlicePart& Part = Recipe.Parts.AddDefaulted_GetRef();
+		Part.Source = SrcStation;
+		Part.Cuts = { { 0, true, 0.f }, { 0, false, Near - Far }, { 1, true, -836.f }, { 1, false, BridgeEdgeY }, { 2, true, 752.f }, { 2, false, 791.5f } };
+		Part.Shift = FVector3f(Side < 0 ? -Near : Far, 833.3f + At - 0.2f, Z - FloorTop);
+		Part.QuarterTurns = Side;
+	}
+
+	/** Closes the tubes of a flight's two railings at piece Y FaceY, where the line of the steps' edges is at Z: a small piece of
+	 * the edge beam's face each, facing +Y (bBack: -Y). */
+	void AddRailCaps(FSliceRecipe& Recipe, const float FaceY, const float Z, const bool bBack)
+	{
+		for (const int32 Side : { -1, 1 })
+		{
+			FSlicePart& Part = Recipe.Parts.AddDefaulted_GetRef();
+			Part.Source = SrcStation;
+			Part.Cuts = { { 0, true, -3.6f }, { 0, false, 3.6f }, { 1, true, -836.f }, { 1, false, BridgeEdgeY }, { 2, true, 772.f }, { 2, false, 778.6f } };
+			Part.Shift = FVector3f(Side * (StairsHalfWidth - 35.1f), 833.3f + (bBack ? -FaceY : FaceY), Z + 99.8f - 775.3f);
+			Part.bTurn = bBack;
+		}
+	}
+
+	/** Collision of a flight's railings, X0..X1 on both sides, over a stretch of steps from Near to Far. */
+	void AddFlightRailBoxes(FSliceRecipe& Recipe, const float Near, const float Far, const float Low, const float High)
+	{
+		for (const float X : { -StairsRailX1, StairsRailX0 })
+		{
+			Recipe.OwnBoxes.Add(MakeBox(X, X + StairsRailX1 - StairsRailX0, Far, Near, Low, High + RailTop - FloorTop));
+		}
+	}
+
+	/** A piece of plain floor, X0..X1, Y0..Y1, its top at Z; bUnderside: only the slab's bottom. */
+	void AddFloor(FSliceRecipe& Recipe, const float X0, const float X1, const float Y0, const float Y1, const float Z = 0.f, const bool bUnderside = false)
+	{
+		// The slab's top is 3.4 cm lower than the edge beam's, as on the catwalk.
+		AddAcrossStrip(Recipe, { -880.f - (Y1 - Y0), 752.f, bUnderside ? 757.f : 791.5f, -880.f }, Y1, false, X0, X1, Z);
+	}
+
+	/** 36 steps, 27 cm deep, up from (Y 945, Z -Drop) to the origin; +Y down. bOnSlab: its foot stands on a landing, whose slab is
+	 * only 35 cm thick, so its beams start at the second step, just over the floor. Else they go into the ground. */
+	void AddFlight(FSliceRecipe& Recipe, const float Drop, const bool bOnSlab)
+	{
+		const float Rise = Drop / StairsSteps, Slope = Rise / StairsRun, Low = -Drop + Rise;
+		for (int32 Index = 0; Index < StairsSteps; ++Index)
+		{
+			AddBridgeStep(Recipe, StairsFootY - StairsRun * Index, -Rise * (StairsSteps - 1 - Index), Index == 0 ? 755.f : 764.f,
+				bOnSlab && Index < 2 ? StairsHalfWidth : StairsInner + 2.f, -861.5f, 777.f);
+		}
+		// One stretch of the catwalk clear of the tray isn't long enough for the beams: two each, joined halfway.
+		constexpr FBridgeSection Underside = { BridgeEdgeY - StairsHalfWidth, 752.f, 757.f };
+		constexpr float Halfway = 486.f;
+		const float BeamFoot = StairsFootY + (bOnSlab ? -StairsRun : StairsRun);
+		for (const int32 Side : { -1, 1 })
+		{
+			for (const FBridgeSection& Section : { Underside, BridgeBeam })
+			{
+				AddSideStrip(Recipe, Side, StairsHalfWidth, Section, BeamFoot, Halfway, 0.f, Slope, ClearShiftX(Side < 0 ? -Halfway : BeamFoot));
+				AddSideStrip(Recipe, Side, StairsHalfWidth, Section, Halfway, 0.f, 0.f, Slope, ClearShiftX(Side < 0 ? 0.f : Halfway));
+			}
+			AddSideStrip(Recipe, Side, StairsHalfWidth, BridgeRail, StairsFootY, 0.f, 0.f, Slope, PostShiftX(Side, StairsFootY - 3.f, Side * 2));
+			if (bOnSlab)
+			{
+				AddSideCap(Recipe, Side, StairsHalfWidth, StairsFootY, StairsFootY - 28.5f, Low);
+			}
+		}
+		if (!bOnSlab)
+		{
+			// The beam across under the first step, twice (down to the deck's sloped side), with both ends closed, and a strip of
+			// floor in the slot behind it.
+			constexpr float FootFace = StairsFootY + 29.f, Along = 5.f * 110.17f;
+			for (const float Top : { -Drop + 2.f, -Drop + 2.f - 31.f })
+			{
+				FSlicePart& Part = Recipe.Parts.AddDefaulted_GetRef();
+				Part.Source = SrcStation;
+				Part.Cuts = { { 0, true, -StairsHalfWidth - Along }, { 0, false, StairsHalfWidth - Along }, { 1, true, -863.f }, { 1, false, BridgeEdgeY },
+					{ 2, true, 752.f }, { 2, false, 791.5f } };
+				Part.Shift = FVector3f(Along, 833.3f + FootFace, Top - FloorTop);
+				AddSideCap(Recipe, -1, StairsHalfWidth, FootFace, FootFace - 30.f, Top);
+				AddSideCap(Recipe, 1, StairsHalfWidth, FootFace, FootFace - 30.f, Top);
+			}
+			AddFloor(Recipe, -StairsInner - 2.f, StairsInner + 2.f, StairsFootY - 5.f, StairsFootY + 8.f, -Drop + 4.3f);
+		}
+		AddRailCaps(Recipe, StairsFootY, Low, false);
+
+		// Collision: a box per step but the last (a landing's floor), and the railings in stretches of five steps.
+		for (int32 Index = 0; Index < StairsSteps - 1; ++Index)
+		{
+			const float Top = -Rise * (StairsSteps - 1 - Index), Face = StairsFootY - StairsRun * Index;
+			Recipe.OwnBoxes.Add(MakeBox(-StairsHalfWidth, StairsHalfWidth, Face - StairsRun, Face, Top - 38.f, Top));
+			if (Index % 5 == 0)
+			{
+				AddFlightRailBoxes(Recipe, Face, Face - 5.f * StairsRun, Top, Top + 4.f * Rise);
+			}
+		}
+	}
+
+	/** The landing at the top of a flight, X -Reach..100, Y -200..0, open to the catwalk at -X; its railings reach to X -RailReach.
+	 * Floor, edge beams (none where the flight and the catwalk join), railings. At the beams' corner each ends inside the
+	 * other, past its bevelled edge, and only their outer faces go on to the corner. */
+	void AddTopLanding(FSliceRecipe& Recipe, const float Reach, const float RailReach)
+	{
+		const float Back = -Reach - 5.f;   // a little into the catwalk
+		AddFloor(Recipe, Back, -StairsInner, -StairsLanding * 0.5f, -18.f);
+		AddFloor(Recipe, -StairsInner - 1.f, StairsInner + 13.f, -StairsLanding * 0.5f, -28.f);
+		AddFloor(Recipe, Back, StairsInner + 13.f, -StairsLanding + 18.f, -StairsLanding * 0.5f);
+		AddFloor(Recipe, -StairsInner - 1.f, StairsInner + 1.f, -28.5f, 0.f, 0.f, true);   // under the last step
+		AddAcrossStrip(Recipe, BridgeBeam, 0.f, false, Back, -StairsInner);
+		AddAcrossStrip(Recipe, BridgeBeam, -StairsLanding, true, Back, StairsHalfWidth - BeamBevel);
+		AddAcrossStrip(Recipe, BeamFace, -StairsLanding, true, StairsHalfWidth - BeamBevel, StairsHalfWidth);
+		AddSideStrip(Recipe, -1, StairsHalfWidth, BridgeBeam, 0.f, -StairsLanding + BeamBevel, -0.2f, 0.f, ClearShiftX(StairsLanding));
+		AddSideStrip(Recipe, -1, StairsHalfWidth, BeamFace, -StairsLanding + BeamBevel, -StairsLanding, -0.2f, 0.f, ClearShiftX(StairsLanding));
+		for (const FBridgeSection& Section : { BridgeRail, StairsPostFeet })
+		{
+			// AddAcrossStrip places a section by its own high edge; the feet's is 31 cm in from the beam's.
+			const float In = BridgeEdgeY - Section.YHigh;
+			AddSideStrip(Recipe, -1, StairsHalfWidth, Section, 0.f, -StairsLanding + 33.5f, 0.f, 0.f, PostShiftX(-1, -4.f, 0));
+			AddSideStrip(Recipe, 1, StairsHalfWidth, Section, 0.f, -36.5f, 0.f, 0.f, PostShiftX(1, -4.f, 0));
+			AddAcrossStrip(Recipe, Section, -In, false, -RailReach - 4.f, -63.5f, 0.f, RailEndShiftX(-RailReach, false));
+			AddAcrossStrip(Recipe, Section, -StairsLanding + In, true, -RailReach - 4.f, 66.5f, 0.f, RailEndShiftX(-RailReach, true));
+		}
+		constexpr float RailHeight = RailTop - FloorTop;
+		Recipe.OwnBoxes.Add(MakeBox(-Reach, StairsHalfWidth, -StairsLanding, 0.f, -38.f, 0.f));
+		Recipe.OwnBoxes.Add(MakeBox(-RailReach, StairsRailX1, -StairsLanding + 28.f, -StairsLanding + 44.f, 0.f, RailHeight));
+		Recipe.OwnBoxes.Add(MakeBox(StairsRailX0, StairsRailX1, -StairsLanding + 28.f, 0.f, 0.f, RailHeight));
+		Recipe.OwnBoxes.Add(MakeBox(-RailReach, -StairsRailX0, -44.f, -28.f, 0.f, RailHeight));
+		Recipe.OwnBoxes.Add(MakeBox(-StairsRailX1, -StairsRailX0, -44.f, 0.f, 0.f, RailHeight));
+	}
+
+	FSliceRecipe StairsRecipe(const TCHAR* Name)
+	{
+		FSliceRecipe Recipe;
+		Recipe.Name = Name;
+		AddFlight(Recipe, StairsDrop, false);
+		AddTopLanding(Recipe, StairsReach, StairsReach);
+		return Recipe;
+	}
+
+	// ---- Ground stairs: from a freight or fluid base's wide walkway (floor base Z 1391) down behind the base to the ground ----
+	// Two of the same flights, side by side: the upper one along the base's back wall (its middle line at base Y 1415), down
+	// toward -X to a landing halfway, and from there the lower one back toward +X, outside it. Piece frame as the stairs': the
+	// origin at the top of the upper flight, +Y down it; the lower one's middle line is at X 200. The landing ends short of the
+	// ladder up the back wall (base X -567). Only on bases with their ports below: the flights cross the side ports' belts.
+	constexpr float GroundDrop = 1391.f * 0.5f;
+	constexpr float GroundReach = 100.f, GroundRailReach = 175.f;   // the catwalk's floor ends at base Y 1315, its back railing is at 1237
+	constexpr float GroundLowerX = 200.f, GroundFarY = 1125.f;      // the lower flight's middle line; the landing's far edge
+	constexpr float GroundNearY = 885.f;                            // the landing's edge under the upper flight's first two steps
+
+	/** Turns everything added since First* half round about Z (bTurn), then moves it. */
+	void MoveFrom(FSliceRecipe& Recipe, const int32 FirstPart, const int32 FirstBox, const bool bTurn, const FVector3f& Offset)
+	{
+		for (int32 Index = FirstPart; Index < Recipe.Parts.Num(); ++Index)
+		{
+			FSlicePart& Part = Recipe.Parts[Index];
+			Part.bTurn = Part.bTurn != bTurn;
+			// Shift comes before the slant and the turns: undo those on the offset.
+			FVector2f Before(Offset.X, Offset.Y);
+			Before = Part.bTurn ? -Before : Before;
+			Before = Part.QuarterTurns > 0 ? FVector2f(Before.Y, -Before.X) : Part.QuarterTurns < 0 ? FVector2f(-Before.Y, Before.X) : Before;
+			Part.Shift += FVector3f(Before.X, Before.Y, Offset.Z - Part.SlantX * Before.X);
+		}
+		for (int32 Index = FirstBox; Index < Recipe.OwnBoxes.Num(); ++Index)
+		{
+			FSliceBox& Box = Recipe.OwnBoxes[Index];
+			if (bTurn)
+			{
+				Box = MakeBox(-Box.Max.X, -Box.Min.X, -Box.Max.Y, -Box.Min.Y, Box.Min.Z, Box.Max.Z);
+			}
+			Box.Min += Offset;
+			Box.Max += Offset;
+		}
+	}
+
+	/** The landing halfway, its floor at Z 0: X -100..300, Y 945..1125, and 60 cm more under the upper flight (X -100..100). */
+	void AddMiddleLanding(FSliceRecipe& Recipe)
+	{
+		constexpr float X0 = -StairsHalfWidth, X1 = StairsHalfWidth, X2 = GroundLowerX + StairsHalfWidth, Y0 = GroundNearY, Y1 = StairsFootY, Y2 = GroundFarY, Join = 1035.f;
+		AddFloor(Recipe, X0 + 18.f, X1 - 18.f, Y0 + 18.f, Join);
+		AddFloor(Recipe, X1 - 18.f, X1 + 33.f, Y1 - 2.f, Join);
+		AddFloor(Recipe, X1 + 33.f, X2 - 18.f, Y1 + 28.f, Join);
+		AddFloor(Recipe, X0 + 18.f, X2 - 18.f, Join, Y2 - 18.f);
+		AddFloor(Recipe, X1 + 30.f, X2 - 30.f, Y1, Y1 + 28.5f, 0.f, true);   // under the lower flight's last step
+		// An edge along X (bBack: facing -Y) or along Y (Side: which way it faces, -1 for +X), with its bare face on to both corners.
+		auto EdgeX = [&Recipe](const float Y, const bool bBack, const float From, const float To)
+		{
+			AddAcrossStrip(Recipe, BridgeBeam, Y, bBack, From + BeamBevel, To - BeamBevel);
+			AddAcrossStrip(Recipe, BeamFace, Y, bBack, From, From + BeamBevel);
+			AddAcrossStrip(Recipe, BeamFace, Y, bBack, To - BeamBevel, To);
+		};
+		auto EdgeY = [&Recipe](const float X, const int32 Side, const FBridgeSection& Section, const float Near, const float Far)
+		{
+			AddSideStrip(Recipe, Side, -float(Side) * X, Section, Near, Far, -0.2f, 0.f, ClearShiftX(Side < 0 ? -Far : Near));
+		};
+		EdgeX(Y2, false, X0, X2);
+		EdgeX(Y0, true, X0, X1);
+		EdgeY(X0, 1, BridgeBeam, Y2 - BeamBevel, Y0 + BeamBevel);
+		EdgeY(X0, 1, BeamFace, Y2, Y2 - BeamBevel);
+		EdgeY(X0, 1, BeamFace, Y0 + BeamBevel, Y0);
+		EdgeY(X2, -1, BridgeBeam, Y2 - BeamBevel, Y1);
+		EdgeY(X2, -1, BeamFace, Y2, Y2 - BeamBevel);
+		EdgeY(X1, -1, BridgeBeam, Y1 - 1.f, Y0 + BeamBevel);   // hidden by the upper flight's first step at its far end
+		EdgeY(X1, -1, BeamFace, Y0 + BeamBevel, Y0);
+		for (const FBridgeSection& Section : { BridgeRail, StairsPostFeet })
+		{
+			const float In = BridgeEdgeY - Section.YHigh;
+			AddSideStrip(Recipe, 1, -X0, Section, Y2 - 33.5f, Y1, 0.f, 0.f, PostShiftX(1, Y2 - 40.f, 0));
+			AddSideStrip(Recipe, -1, X2, Section, Y2 - 33.5f, Y1, 0.f, 0.f, PostShiftX(-1, Y2 - 40.f, 0));
+			AddAcrossStrip(Recipe, Section, Y2 - In, false, X0 + 33.5f, X2 - 33.5f, 0.f, -10.f);   // posts at X -7, 103 and 213
+		}
+		constexpr float RailHeight = RailTop - FloorTop;
+		Recipe.OwnBoxes.Add(MakeBox(X0, X2, Y1, Y2, -38.f, 0.f));
+		Recipe.OwnBoxes.Add(MakeBox(X0, X1, Y0, Y1, -38.f, 0.f));
+		Recipe.OwnBoxes.Add(MakeBox(X0 + 28.f, X2 - 28.f, Y2 - 44.f, Y2 - 28.f, 0.f, RailHeight));
+		Recipe.OwnBoxes.Add(MakeBox(X0 + 28.f, X0 + 44.f, Y1, Y2 - 28.f, 0.f, RailHeight));
+		Recipe.OwnBoxes.Add(MakeBox(X2 - 44.f, X2 - 28.f, Y1, Y2 - 28.f, 0.f, RailHeight));
+	}
+
+	FSliceRecipe GroundStairsRecipe(const TCHAR* Name)
+	{
+		FSliceRecipe Recipe;
+		Recipe.Name = Name;
+		AddFlight(Recipe, GroundDrop, true);
+		AddTopLanding(Recipe, GroundReach, GroundRailReach);
+		int32 FirstPart = Recipe.Parts.Num(), FirstBox = Recipe.OwnBoxes.Num();
+		AddMiddleLanding(Recipe);
+		MoveFrom(Recipe, FirstPart, FirstBox, false, FVector3f(0.f, 0.f, -GroundDrop));
+		FirstPart = Recipe.Parts.Num();
+		FirstBox = Recipe.OwnBoxes.Num();
+		AddFlight(Recipe, GroundDrop, false);
+		MoveFrom(Recipe, FirstPart, FirstBox, true, FVector3f(GroundLowerX, StairsFootY, -GroundDrop));
+		// The landing's two legs: the side column of the station's tower (vanilla X 489..535, Y -1469..-1284, closed all round),
+		// quarter-turned, 185 cm wide along X.
+		constexpr float LegTop = -GroundDrop - 35.f, LegY = 1035.f, From = 700.f;
+		for (const float X : { 0.f, GroundLowerX })
+		{
+			FSlicePart& Part = Recipe.Parts.AddDefaulted_GetRef();
+			Part.Source = SrcStation;
+			Part.Cuts = { { 0, true, 488.9f }, { 0, false, 545.f }, { 1, true, -1475.f }, { 1, false, -1278.f }, { 2, true, From }, { 2, false, From + LegTop + 2.f * GroundDrop } };
+			Part.Shift = FVector3f(LegY - 512.f, 1376.5f - X, -2.f * GroundDrop - From);
+			Part.QuarterTurns = 1;
+			Recipe.OwnBoxes.Add(MakeBox(X - 93.f, X + 93.f, LegY - 23.f, LegY + 23.f, -2.f * GroundDrop, LegTop));
+		}
+		return Recipe;
+	}
+
+	// ---- Connecting stairs: along a station or empty base's walkway up to the freight or fluid walkway of the next base ----
+	// Piece frame: the origin at the foot, on the middle line, at the lower floor's height; -Y up the flight, which ends at the
+	// base's end (X +-800), where the other catwalk's own edge is the last step. A little steeper than the deck stairs, so that
+	// two of them, one each way, leave 1.6 m between their feet. In front of every gantry style's tower (base Y 660..860), over
+	// the ladder's hatch (2.3 m of headroom there) and beside a footbridge's opening.
+	constexpr int32 LinkSteps = 30;
+	constexpr float LinkRun = 24.f, LinkRise = 600.f / (LinkSteps + 1);
+
+	FSliceRecipe LinkRecipe(const TCHAR* Name)
+	{
+		FSliceRecipe Recipe;
+		Recipe.Name = Name;
+		constexpr float Slope = LinkRise / LinkRun, Top = -LinkRun * LinkSteps;
+		for (int32 Index = 0; Index < LinkSteps; ++Index)
+		{
+			// The first two over the full width. The catwalk's slab is only 35 cm thick, so the beams start at the second step, where
+			// their undersides are just over the floor.
+			AddBridgeStep(Recipe, -LinkRun * Index, LinkRise * (Index + 1), Index == 0 ? 755.f : 764.f, Index < 2 ? StairsHalfWidth : StairsInner + 2.f, -859.5f, 778.f);
+			Recipe.OwnBoxes.Add(MakeBox(-StairsHalfWidth, StairsHalfWidth, -LinkRun * (Index + 1), -LinkRun * Index, LinkRise * (Index + 1) - 38.f, LinkRise * (Index + 1)));
+			if (Index % 5 == 0)
+			{
+				AddFlightRailBoxes(Recipe, -LinkRun * Index, -LinkRun * (Index + 5), LinkRise * (Index + 1), LinkRise * (Index + 5));
+			}
+		}
+		for (const int32 Side : { -1, 1 })
+		{
+			AddSideCap(Recipe, Side, StairsHalfWidth, 0.f, -26.5f, LinkRise);
+			for (const FBridgeSection& Section : { FBridgeSection{ BridgeEdgeY - StairsHalfWidth, 752.f, 757.f }, BridgeBeam })
+			{
+				AddSideStrip(Recipe, Side, StairsHalfWidth, Section, -LinkRun, Top, LinkRise, Slope, ClearShiftX(Side < 0 ? -Top : -LinkRun));
+			}
+			AddSideStrip(Recipe, Side, StairsHalfWidth, BridgeRail, 0.f, Top, LinkRise, Slope, PostShiftX(Side, -3.f, 0));
+		}
+		AddRailCaps(Recipe, 0.f, LinkRise, false);
+		AddRailCaps(Recipe, Top, LinkRise * (LinkSteps + 1), true);
+		return Recipe;
+	}
+
+	/** A catwalk with an opening in its front railing for a footbridge (the bridge's own railings close it at the sides). */
+	FSliceRecipe OpenedWalkway(const TCHAR* Name, FSliceRecipe Recipe)
+	{
+		Recipe.Name = Name;
+		FSlicePart& Catwalk = Recipe.Parts[0];   // the one part with the front railing
+		const FSliceBox Gap = MakeBox(-BridgeOpening, BridgeOpening, -900.f, -825.f, 791.5f, 1000.f);
+		Catwalk.Carves.Add(Catwalk.bTurn ? Gap : MirrorY(Gap));
+		TArray<FSliceBox> Boxes;
+		for (const FSliceBox& Box : Recipe.OwnBoxes)
+		{
+			const bool bFrontRail = Box.Max.Y < -100.f;
+			if (!bFrontRail)
+			{
+				Boxes.Add(Box);
+				continue;
+			}
+			FSliceBox Left = Box, Right = Box;
+			Left.Max.X = -BridgeOpening;
+			Right.Min.X = BridgeOpening;
+			Boxes.Add(Left);
+			Boxes.Add(Right);
+		}
+		Recipe.OwnBoxes = MoveTemp(Boxes);
 		return Recipe;
 	}
 
@@ -545,6 +1062,18 @@ namespace
 			Out.Add(WalkwayRecipe(TEXT("Walkway_C"), true));
 			Out.Add(FarWalkwayRecipe(TEXT("Walkway_F")));
 			Out.Add(CraneWalkwayRecipe(TEXT("Walkway_K")));
+			Out.Add(OpenedWalkway(TEXT("Walkway_S_Open"), WalkwayRecipe(TEXT("Walkway_S"), false)));
+			Out.Add(OpenedWalkway(TEXT("Walkway_C_Open"), WalkwayRecipe(TEXT("Walkway_C"), true)));
+			Out.Add(WalkwayRecipe(TEXT("Walkway_C_Back"), true, true));
+			Out.Add(OpenedWalkway(TEXT("Walkway_C_OpenBack"), WalkwayRecipe(TEXT("Walkway_C"), true, true)));
+			Out.Add(OpenedWalkway(TEXT("Walkway_F_Open"), FarWalkwayRecipe(TEXT("Walkway_F"))));
+			Out.Add(BridgeRecipe(TEXT("Bridge_S"), false));
+			Out.Add(BridgeRecipe(TEXT("Bridge_C"), true));
+			Out.Add(BridgeEndRecipe(TEXT("BridgeEnd"), BridgeHalfWidth));
+			Out.Add(StairsRecipe(TEXT("Stairs")));
+			Out.Add(GroundStairsRecipe(TEXT("Ground")));
+			Out.Add(LinkRecipe(TEXT("Link")));
+			Out.Add(BridgeEndRecipe(TEXT("LinkEnd"), StairsHalfWidth));
 			Out.Add(NameSignRecipe(TEXT("NameSign")));
 			Out.Add(PortBackRecipe(TEXT("PortBack")));
 			return Out;
@@ -1092,6 +1621,22 @@ namespace
 	void TransformCorner(FCorner& C, const FSlicePart& Recipe)
 	{
 		C.Position += Recipe.Shift;
+		if (Recipe.SlantX != 0.f)
+		{
+			// A shear: tangents go with the geometry, normals with its inverse transpose.
+			C.Position.Z += Recipe.SlantX * C.Position.X;
+			C.TangentX = FVector3f(C.TangentX.X, C.TangentX.Y, C.TangentX.Z + Recipe.SlantX * C.TangentX.X).GetSafeNormal();
+			const FVector3f Normal = FVector3f(C.TangentZ.X - Recipe.SlantX * C.TangentZ.Z, C.TangentZ.Y, C.TangentZ.Z).GetSafeNormal();
+			C.TangentZ = FVector4f(Normal, C.TangentZ.W);
+		}
+		if (Recipe.QuarterTurns != 0)
+		{
+			// A quarter turn (counterclockwise from above for 1): no winding change either.
+			const float Way = float(Recipe.QuarterTurns);
+			C.Position = FVector3f(-Way * C.Position.Y, Way * C.Position.X, C.Position.Z);
+			C.TangentX = FVector3f(-Way * C.TangentX.Y, Way * C.TangentX.X, C.TangentX.Z);
+			C.TangentZ = FVector4f(-Way * C.TangentZ.Y, Way * C.TangentZ.X, C.TangentZ.Z, C.TangentZ.W);
+		}
 		if (Recipe.bTurn)
 		{
 			// A turn keeps the handedness: no binormal flip, no winding change.
@@ -1284,6 +1829,62 @@ namespace
 		return LoadObject<UStaticMesh>(nullptr, *Path);
 	}
 
+#if OPENSTATIONS_DEV_COMMANDS
+	/** "AIRFLOOR": every 20 cm on the floors among a recipe's own collision boxes (at least 60 x 60 cm, at most 60 cm thick), some
+	 * visible triangle lies at most 40 cm below the box's top. Without one, players stand on air there. */
+	void CheckFloors(const FSliceRecipe& Recipe, const FMeshDescription& Mesh)
+	{
+		const TVertexAttributesConstRef<FVector3f> Positions = FStaticMeshConstAttributes(Mesh).GetVertexPositions();
+		int32 Points = 0, Bare = 0;
+		FVector3f FirstBare = FVector3f::ZeroVector;
+		for (const FSliceBox& Box : Recipe.OwnBoxes)
+		{
+			const FVector3f Size = Box.Max - Box.Min;
+			if (Size.X < 60.f || Size.Y < 60.f || Size.Z > 60.f)
+			{
+				continue;
+			}
+			TArray<TStaticArray<FVector3f, 3>> Near;
+			for (const FTriangleID Triangle : Mesh.Triangles().GetElementIDs())
+			{
+				const TArrayView<const FVertexID> Corners = Mesh.GetTriangleVertices(Triangle);
+				TStaticArray<FVector3f, 3> P;
+				for (int32 Corner = 0; Corner < 3; ++Corner)
+				{
+					P[Corner] = Positions[Corners[Corner]];
+				}
+				const FVector3f Low = P[0].ComponentMin(P[1]).ComponentMin(P[2]), High = P[0].ComponentMax(P[1]).ComponentMax(P[2]);
+				if (High.X >= Box.Min.X && Low.X <= Box.Max.X && High.Y >= Box.Min.Y && Low.Y <= Box.Max.Y && High.Z >= Box.Max.Z - 40.f && Low.Z <= Box.Max.Z + 10.f)
+				{
+					Near.Add(P);
+				}
+			}
+			for (float X = Box.Min.X + 10.3f; X < Box.Max.X; X += 20.f)
+			{
+				for (float Y = Box.Min.Y + 10.3f; Y < Box.Max.Y; Y += 20.f)
+				{
+					++Points;
+					const bool bShown = Near.ContainsByPredicate([X, Y](const TStaticArray<FVector3f, 3>& P)
+					{
+						auto Across = [X, Y](const FVector3f& A, const FVector3f& B) { return (B.X - A.X) * (Y - A.Y) - (B.Y - A.Y) * (X - A.X); };
+						const float D0 = Across(P[0], P[1]), D1 = Across(P[1], P[2]), D2 = Across(P[2], P[0]);
+						return (D0 != 0.f || D1 != 0.f || D2 != 0.f) && ((D0 >= 0.f && D1 >= 0.f && D2 >= 0.f) || (D0 <= 0.f && D1 <= 0.f && D2 <= 0.f));
+					});
+					if (!bShown && Bare++ == 0)
+					{
+						FirstBare = FVector3f(X, Y, Box.Max.Z);
+					}
+				}
+			}
+		}
+		if (Points > 0)
+		{
+			UE_LOG(LogOpenStations, Log, TEXT("[Dev] AIRFLOOR %s %s: %d of %d floor points show nothing%s"), Recipe.Name, Bare == 0 ? TEXT("PASS") : TEXT("FAIL"), Bare, Points,
+				Bare == 0 ? TEXT("") : *FString::Printf(TEXT(", first at (%.0f, %.0f, %.0f)"), FirstBare.X, FirstBare.Y, FirstBare.Z));
+		}
+	}
+#endif
+
 	/**
 	 * Replaces the shipped placeholder mesh data (a plain box of ours) with the cut vanilla geometry, in the asset
 	 * object itself: every Blueprint template, hologram and placed base references that object, so they all follow.
@@ -1320,6 +1921,12 @@ namespace
 				Description.Vertices().Num(), LOD.NumUVs, LOD.Colors.Num() > 0 ? TEXT("with") : TEXT("no")));
 		}
 		const double SliceMs = (FPlatformTime::Seconds() - SliceStart) * 1000.0;
+#if OPENSTATIONS_DEV_COMMANDS
+		if (Descriptions.Num() > 0)
+		{
+			CheckFloors(Recipe, Descriptions[0]);
+		}
+#endif
 		if (Descriptions.Num() == 0)
 		{
 			OutReport = FString::Printf(TEXT("the cuts left nothing (%s)"), *FString::Join(LODNotes, TEXT("; ")));

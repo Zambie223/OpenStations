@@ -45,6 +45,10 @@ namespace
 		{
 		case EOSPieceKind::Gantry: return UOSAttach_GantrySocket::StaticClass();
 		case EOSPieceKind::Walkway: return UOSAttach_WalkwaySocket::StaticClass();
+		case EOSPieceKind::Bridge: return UOSAttach_BridgeSocket::StaticClass();
+		case EOSPieceKind::Stairs: return UOSAttach_StairsSocket::StaticClass();
+		case EOSPieceKind::Link: return UOSAttach_LinkSocket::StaticClass();
+		case EOSPieceKind::Ground: return UOSAttach_GroundSocket::StaticClass();
 		default: return UOSAttach_MiddleSocket::StaticClass();
 		}
 	}
@@ -55,8 +59,18 @@ namespace
 		{
 		case EOSPieceKind::Gantry: return UOSAttach_BaseGantrySlot::StaticClass();
 		case EOSPieceKind::Walkway: return UOSAttach_GantryTopSlot::StaticClass();
+		case EOSPieceKind::Bridge: return UOSAttach_WalkwayBridgeSlot::StaticClass();
+		case EOSPieceKind::Stairs: return UOSAttach_WalkwayStairsSlot::StaticClass();
+		case EOSPieceKind::Link: return UOSAttach_WalkwayLinkSlot::StaticClass();
+		case EOSPieceKind::Ground: return UOSAttach_WalkwayGroundSlot::StaticClass();
 		default: return UOSAttach_GantryMiddleSlot::StaticClass();
 		}
+	}
+
+	/** What a piece that doesn't sit on a base sits on. */
+	EOSPieceKind OSParentKindFor(const EOSPieceKind Kind)
+	{
+		return Kind == EOSPieceKind::Walkway || Kind == EOSPieceKind::Span ? EOSPieceKind::Gantry : EOSPieceKind::Walkway;
 	}
 
 	const FName OSKitTagS(TEXT("OSKit_S"));
@@ -74,7 +88,7 @@ namespace
 	{
 		return FMath::Abs(Facing.X) > 0.01 ? Facing.X > 0.0 : Facing.Y > 0.0;
 	}
-	/** A gantry's beam end parts (create_assets.py BEAM_END_TAG). */
+	/** A gantry's beam end parts and the end railing of a footbridge or connecting stairs (create_assets.py BEAM_END_TAG). */
 	const FName OSBeamEndTag(TEXT("OSBeamEnd"));
 	/** The beam tip is this far from the middle slot, back toward the gantry (gantry frame +Y; create_assets.py). */
 	constexpr double OSTipFromMiddleSlot = 400.0;
@@ -283,12 +297,12 @@ bool AOSStationPiece::AttachTo(AActor* Target, const TCHAR* Reason)
 	}
 	else
 	{
-		AOSStationPiece* Gantry = Cast<AOSStationPiece>(Target);
-		if (!Gantry || Gantry->GetKind() != EOSPieceKind::Gantry)
+		AOSStationPiece* Parent = Cast<AOSStationPiece>(Target);
+		if (!Parent || Parent->GetKind() != OSParentKindFor(mKind))
 		{
 			return false;
 		}
-		mParentPiece = Gantry;
+		mParentPiece = Parent;
 		mBase = nullptr;
 	}
 	UE_LOG(LogOpenStations, Verbose, TEXT("%s attached to %s (%s)"), *GetName(), *Target->GetName(), Reason);
@@ -407,7 +421,7 @@ bool AOSStationPiece::ResolveAttachment(const TCHAR* Reason)
 		Registry->GetAll(All);
 		for (AOSStationPiece* Candidate : All)
 		{
-			if (Candidate != this && Candidate->GetKind() == EOSPieceKind::Gantry && !Candidate->IsActorBeingDestroyed()
+			if (Candidate != this && Candidate->GetKind() == OSParentKindFor(mKind) && !Candidate->IsActorBeingDestroyed()
 				&& FVector::Dist(Candidate->GetActorLocation(), Here) <= OSCandidateRadius && Matches(Candidate))
 			{
 				return AttachTo(Candidate, Reason);
@@ -423,7 +437,7 @@ void AOSStationPiece::OnRep_Attachment()
 	ApplyVariant();
 	if (UOSPieceRegistry* Registry = UOSPieceRegistry::Get(GetWorld()))
 	{
-		Registry->RequestBeamEndRefresh();   // a span found its gantry, or a gantry its base
+		Registry->RequestBeamEndRefresh();   // a piece found what it sits on
 	}
 }
 
@@ -543,7 +557,12 @@ void AOSStationPiece::UpdateBeamEnd(const TArray<FVector>& OtherTips)
 	{
 		bContinued = OtherTips.ContainsByPredicate([&Tip](const FVector& Other) { return FVector::DistSquared(Other, Tip) < OSTipsMeet * OSTipsMeet; });
 	}
-	bBeamEndShown = !bContinued;
+	SetEndShown(!bContinued);
+}
+
+void AOSStationPiece::SetEndShown(const bool bShown)
+{
+	bBeamEndShown = bShown;
 	const FName Active = mAppliedKitTag.IsNone() ? OSKitTagS : mAppliedKitTag;
 	TInlineComponentArray<UPrimitiveComponent*> Parts(this);
 	for (UPrimitiveComponent* Part : Parts)
@@ -553,6 +572,109 @@ void AOSStationPiece::UpdateBeamEnd(const TArray<FVector>& OtherTips)
 			const bool bOn = bBeamEndShown && Part->ComponentHasTag(Active);
 			Part->SetVisibility(bOn);
 			Part->SetCollisionEnabled(bOn ? ECollisionEnabled::QueryAndPhysics : ECollisionEnabled::NoCollision);
+		}
+	}
+}
+
+bool AOSStationPiece::GetBridgeTip(FVector& OutTip) const
+{
+	return mKind == EOSPieceKind::Bridge && GetEndPlace(OutTip);
+}
+
+bool AOSStationPiece::GetEndPlace(FVector& Out) const
+{
+	// The end railing's own place (create_assets.py): the end of the deck, at floor height.
+	const FName Active = mAppliedKitTag.IsNone() ? OSKitTagS : mAppliedKitTag;
+	TInlineComponentArray<UPrimitiveComponent*> Parts(this);
+	for (const UPrimitiveComponent* Part : Parts)
+	{
+		if (Part && Part->ComponentHasTag(OSBeamEndTag) && Part->ComponentHasTag(Active))
+		{
+			Out = Part->GetComponentLocation();
+			return true;
+		}
+	}
+	return false;
+}
+
+void AOSStationPiece::UpdateBridgeEnd(const TArray<FVector>& OtherTips)
+{
+	FVector Tip;
+	if (GetBridgeTip(Tip))
+	{
+		// In height too: a footbridge over a station base ends 4.5 m below one over a freight or fluid base.
+		SetEndShown(!OtherTips.ContainsByPredicate([&Tip](const FVector& Other) { return FVector::DistSquared(Other, Tip) < OSTipsMeet * OSTipsMeet; }));
+	}
+}
+
+void AOSStationPiece::UpdateLinkEnd(const TArray<AOSStationPiece*>& Others)
+{
+	FVector Top;
+	if (mKind == EOSPieceKind::Link && GetEndPlace(Top))
+	{
+		SetEndShown(!Others.ContainsByPredicate([&Top](const AOSStationPiece* Other) { return Other && !Other->IsActorBeingDestroyed() && Other->HasHighEndAt(Top); }));
+	}
+}
+
+bool AOSStationPiece::HasHighEndAt(const FVector& Place) const
+{
+	if (mKind != EOSPieceKind::Walkway || mAppliedKitTag != OSKitTagC)
+	{
+		return false;
+	}
+	// The wide catwalk: X +-800, Y -171 (its front edge) to 592, floor top Z 651; the stairs are 2 m wide.
+	const FVector Local = GetActorTransform().InverseTransformPosition(Place);
+	return FMath::Abs(FMath::Abs(Local.X) - 800.0) < 20.0 && Local.Y > -71.0 && Local.Y < 492.0 && FMath::Abs(Local.Z - 651.0) < 20.0;
+}
+
+bool AOSStationPiece::HasClearBack(const AFGBuildable* Base)
+{
+	// FreightBelow, FluidInBelow, ...: class names are ours and never change (they are in saves).
+	return Base && Base->GetClass()->GetName().Contains(TEXT("Below"));
+}
+
+void AOSStationPiece::UpdateRailOpenings()
+{
+	if (mKind != EOSPieceKind::Walkway || mOpenMeshes.Num() == 0)
+	{
+		return;
+	}
+	bBridgeOpen = false;
+	bBackOpen = false;
+	if (const UOSPieceRegistry* Registry = UOSPieceRegistry::Get(GetWorld()))
+	{
+		TArray<AOSStationPiece*> ChildPieces;
+		Registry->GetChildrenOf(this, ChildPieces);
+		for (const AOSStationPiece* Child : ChildPieces)
+		{
+			if (Child && !Child->IsActorBeingDestroyed())
+			{
+				bBridgeOpen |= Child->GetKind() == EOSPieceKind::Bridge;
+				bBackOpen |= Child->GetKind() == EOSPieceKind::Ground;
+			}
+		}
+	}
+	SwapKitMeshes(mOpenMeshes, bBridgeOpen);
+	SwapKitMeshes(mBackOpenMeshes, bBackOpen);
+}
+
+void AOSStationPiece::SwapKitMeshes(const TMap<TObjectPtr<UStaticMesh>, TObjectPtr<UStaticMesh>>& Swaps, const bool bAlternate)
+{
+	TInlineComponentArray<UStaticMeshComponent*> Parts(this);
+	for (UStaticMeshComponent* Part : Parts)
+	{
+		if (!Part || !IsKitPart(Part))
+		{
+			continue;
+		}
+		for (const TPair<TObjectPtr<UStaticMesh>, TObjectPtr<UStaticMesh>>& Swap : Swaps)
+		{
+			const UStaticMesh* Shown = Part->GetStaticMesh();
+			UStaticMesh* Wanted = bAlternate ? Swap.Value.Get() : Swap.Key.Get();
+			if (Wanted && Shown != Wanted && (Shown == Swap.Key.Get() || Shown == Swap.Value.Get()))
+			{
+				Part->SetStaticMesh(Wanted);   // same vanilla materials; paint (custom primitive data) stays on the component
+			}
 		}
 	}
 }
@@ -669,23 +791,7 @@ void AOSStationPiece::UpdateHalf(const TArray<AOSStationPiece*>& Others)
 			&& FVector::DistSquared(Theirs, Tip) < OSTipsMeet * OSTipsMeet && (Other->GetActorQuat().GetAxisY() | Facing) < -0.9;
 	});
 	bFarHalf = bPaired && OSTakesFarHalf(Facing);
-	TInlineComponentArray<UStaticMeshComponent*> Parts(this);
-	for (UStaticMeshComponent* Part : Parts)
-	{
-		if (!Part || !IsKitPart(Part))
-		{
-			continue;
-		}
-		for (const TPair<TObjectPtr<UStaticMesh>, TObjectPtr<UStaticMesh>>& Halves : mFarHalfMeshes)
-		{
-			const UStaticMesh* Shown = Part->GetStaticMesh();
-			UStaticMesh* Wanted = bFarHalf ? Halves.Value.Get() : Halves.Key.Get();
-			if (Wanted && Shown != Wanted && (Shown == Halves.Key.Get() || Shown == Halves.Value.Get()))
-			{
-				Part->SetStaticMesh(Wanted);   // same vanilla materials; paint (custom primitive data) stays on the component
-			}
-		}
-	}
+	SwapKitMeshes(mFarHalfMeshes, bFarHalf);
 	// Its catwalk goes with the tower.
 	if (const UOSPieceRegistry* Registry = UOSPieceRegistry::Get(GetWorld()))
 	{
@@ -744,9 +850,14 @@ void AOSStationPiece::ApplyKitSet(const FName ActiveTag)
 
 bool AOSStationPiece::IsPointActive(const FFGAttachmentPoint& Point) const
 {
+	if (Point.Type == UOSAttach_WalkwayGroundSlot::StaticClass() && !HasClearBack(GetBase()))
+	{
+		return false;
+	}
 	const FName Active = mAppliedKitTag.IsNone() ? OSKitTagS : mAppliedKitTag;
 	AOSStationPiece* MutableThis = const_cast<AOSStationPiece*>(this);
 	TInlineComponentArray<UFGAttachmentPointComponent*> Components(MutableThis);
+	bool bInOtherSet = false;
 	for (const UFGAttachmentPointComponent* Component : Components)
 	{
 		if (!Component)
@@ -757,10 +868,15 @@ bool AOSStationPiece::IsPointActive(const FFGAttachmentPoint& Point) const
 		const FFGAttachmentPoint Made = Component->CreateAttachmentPoint(MutableThis);
 		if (Made.Type == Point.Type && Made.RelativeTransform.GetLocation().Equals(Point.RelativeTransform.GetLocation(), 1.0))
 		{
-			return !IsKitPart(Component) || Component->ComponentHasTag(Active);
+			// Two sets can have a point in the same place (a walkway's footbridge slot in S and F): either will do.
+			if (!IsKitPart(Component) || Component->ComponentHasTag(Active))
+			{
+				return true;
+			}
+			bInOtherSet = true;
 		}
 	}
-	return true;
+	return !bInOtherSet;
 }
 
 void AOSStationPiece::RefreshPowerLinks()
@@ -922,15 +1038,11 @@ void AOSStationPiece::GetDismantleRefund_Implementation(TArray<FInventoryStack>&
 void AOSStationPiece::GetChildDismantleActors_Implementation(TArray<AActor*>& OutChildDismantleActors) const
 {
 	Super::GetChildDismantleActors_Implementation(OutChildDismantleActors);
-	if (mKind != EOSPieceKind::Gantry)
-	{
-		return;
-	}
 	if (const UOSPieceRegistry* Registry = UOSPieceRegistry::Get(GetWorld()))
 	{
-		TArray<AOSStationPiece*> PieceChildren;
-		Registry->GetChildrenOf(this, PieceChildren);
-		for (AOSStationPiece* Child : PieceChildren)
+		TArray<AOSStationPiece*> Above;
+		Registry->GetAllAbove(this, Above);
+		for (AOSStationPiece* Child : Above)
 		{
 			OutChildDismantleActors.AddUnique(Child);
 		}

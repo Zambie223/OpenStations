@@ -13,6 +13,10 @@ class AFGBuildable;
  *   base   OSAttach_BaseGantrySlot  <- OSAttach_GantrySocket     gantry
  *   gantry OSAttach_GantryTopSlot   <- OSAttach_WalkwaySocket    walkway
  *   gantry OSAttach_GantryMiddleSlot <- OSAttach_MiddleSocket    middle span (over the next track)
+ *   walkway OSAttach_WalkwayBridgeSlot <- OSAttach_BridgeSocket  footbridge (across the pair of tracks)
+ *   walkway OSAttach_WalkwayStairsSlot <- OSAttach_StairsSocket  stairs (down to the deck)
+ *   walkway OSAttach_WalkwayLinkSlot <- OSAttach_LinkSocket      connecting stairs (up to the next base's walkway)
+ *   walkway OSAttach_WalkwayGroundSlot <- OSAttach_GroundSocket  ground stairs (down behind the base)
  * Same-type snapping (which the game allows by default) is turned off, so e.g. a gantry never snaps to another
  * gantry's socket.
  */
@@ -71,6 +75,70 @@ class OPENSTATIONS_API UOSAttach_MiddleSocket : public UOSAttachmentPointTypeBas
 	GENERATED_BODY()
 public:
 	UOSAttach_MiddleSocket();
+};
+
+UCLASS()
+class OPENSTATIONS_API UOSAttach_WalkwayBridgeSlot : public UOSAttachmentPointTypeBase
+{
+	GENERATED_BODY()
+public:
+	UOSAttach_WalkwayBridgeSlot();
+};
+
+UCLASS()
+class OPENSTATIONS_API UOSAttach_BridgeSocket : public UOSAttachmentPointTypeBase
+{
+	GENERATED_BODY()
+public:
+	UOSAttach_BridgeSocket();
+};
+
+UCLASS()
+class OPENSTATIONS_API UOSAttach_WalkwayStairsSlot : public UOSAttachmentPointTypeBase
+{
+	GENERATED_BODY()
+public:
+	UOSAttach_WalkwayStairsSlot();
+};
+
+UCLASS()
+class OPENSTATIONS_API UOSAttach_StairsSocket : public UOSAttachmentPointTypeBase
+{
+	GENERATED_BODY()
+public:
+	UOSAttach_StairsSocket();
+};
+
+UCLASS()
+class OPENSTATIONS_API UOSAttach_WalkwayLinkSlot : public UOSAttachmentPointTypeBase
+{
+	GENERATED_BODY()
+public:
+	UOSAttach_WalkwayLinkSlot();
+};
+
+UCLASS()
+class OPENSTATIONS_API UOSAttach_LinkSocket : public UOSAttachmentPointTypeBase
+{
+	GENERATED_BODY()
+public:
+	UOSAttach_LinkSocket();
+};
+
+UCLASS()
+class OPENSTATIONS_API UOSAttach_WalkwayGroundSlot : public UOSAttachmentPointTypeBase
+{
+	GENERATED_BODY()
+public:
+	UOSAttach_WalkwayGroundSlot();
+};
+
+UCLASS()
+class OPENSTATIONS_API UOSAttach_GroundSocket : public UOSAttachmentPointTypeBase
+{
+	GENERATED_BODY()
+public:
+	UOSAttach_GroundSocket();
 };
 
 namespace OpenStations

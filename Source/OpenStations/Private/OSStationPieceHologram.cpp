@@ -11,7 +11,7 @@
 
 UOSCDMustSnapToStation::UOSCDMustSnapToStation()
 {
-	mDisqfualifyingText = NSLOCTEXT("OpenStations", "MustSnapToStation", "Aim at an Open Stations base (gantries) or at a gantry (walkways and middle spans)");
+	mDisqfualifyingText = NSLOCTEXT("OpenStations", "MustSnapToStation", "Aim at an Open Stations base (gantries), at a gantry (walkways and middle spans) or at a walkway (footbridges and stairs)");
 }
 
 void AOSStationPieceHologram::CheckValidPlacement()
@@ -126,7 +126,7 @@ void AOSStationPieceHologram::PostHologramPlacement(const FHitResult& hitResult,
 	}
 	// The base under it: what it snapped to, or that gantry's base. Station-base set when it isn't snapped.
 	AActor* SnapOwner = GetSnappedOwner();
-	const AOSStationPiece* Gantry = Cast<AOSStationPiece>(SnapOwner);
+	const AOSStationPiece* Gantry = Cast<AOSStationPiece>(SnapOwner);   // a footbridge's or stairs' is a walkway: neither crane nor half
 	// A walkway on a crane gantry: the narrow catwalk; on one showing the other half: that half's (only walkways have those).
 	const FName Wanted = AOSStationPiece::KitTagFor(AOSStationPiece::GetBaseKind(Gantry ? Gantry->GetBase() : SnapOwner), Gantry && Gantry->CarriesCrane(),
 		Gantry && Gantry->IsFarHalf());
@@ -147,13 +147,14 @@ void AOSStationPieceHologram::PostHologramPlacement(const FHitResult& hitResult,
 void AOSStationPieceHologram::GetIgnoredClearanceActors(TSet<AActor*>& IgnoredActors) const
 {
 	Super::GetIgnoredClearanceActors(IgnoredActors);
-	// A piece sits on/in what it snapped to (and a walkway or span also over its gantry's base).
+	// A piece sits on/in what it snapped to, and also over what that stands on, down to the base.
 	if (AActor* SnappedOwner = GetSnappedOwner())
 	{
 		IgnoredActors.Add(SnappedOwner);
-		if (const AOSStationPiece* Gantry = Cast<AOSStationPiece>(SnappedOwner))
+		for (AOSStationPiece* Under = Cast<AOSStationPiece>(SnappedOwner); Under; Under = Under->GetParentPiece())
 		{
-			if (AActor* Base = Gantry->GetBase())
+			IgnoredActors.Add(Under);
+			if (AActor* Base = Under->GetBase())
 			{
 				IgnoredActors.Add(Base);
 			}

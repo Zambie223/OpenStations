@@ -2,6 +2,13 @@
 
 Changes since the first public release are listed here, newest first.
 
+## 0.1.5 (pre-release)
+
+- New: the Freight Status Screen, a small screen that snaps onto any freight or fluid base. It shows whether the base loads or
+  unloads trains, how full it is, the three items it holds most of (or its fluid), and how much its belts or pipes bring in
+  and take out per minute.
+- Changed: the build menu section "Gantries and Gantry Pieces" is now called "Gantries and Add-ons".
+
 ## 0.1.4 (pre-release)
 
 - New: the Footbridge. It snaps onto the front of a gantry walkway and crosses over the track; built from both sides of a

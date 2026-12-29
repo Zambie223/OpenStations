@@ -1,17 +1,23 @@
 #include "OSStationPieceHologram.h"
 
 #include "OSAttachmentPointTypes.h"
+#include "OSPieceRegistry.h"
 #include "OSStationPiece.h"
+#include "OpenStationsConstants.h"
 #include "OpenStationsLog.h"
 
+#include "Buildables/FGBuildableRailroadTrack.h"
+#include "Buildables/FGBuildableTrainPlatform.h"
 #include "Engine/BlueprintGeneratedClass.h"
 #include "Engine/SCS_Node.h"
 #include "Engine/SimpleConstructionScript.h"
+#include "EngineUtils.h"
 #include "FGAttachmentPointComponent.h"
+#include "UObject/UnrealType.h"
 
 UOSCDMustSnapToStation::UOSCDMustSnapToStation()
 {
-	mDisqfualifyingText = NSLOCTEXT("OpenStations", "MustSnapToStation", "Aim at an Open Stations base (gantries), at a gantry (walkways and middle spans) or at a walkway (footbridges and stairs)");
+	mDisqfualifyingText = NSLOCTEXT("OpenStations", "MustSnapToStation", "Aim at an Open Stations base (gantries; status screens on a freight or fluid one), at a gantry (walkways and middle spans) or at a walkway (footbridges and stairs)");
 }
 
 void AOSStationPieceHologram::CheckValidPlacement()
@@ -70,6 +76,70 @@ void AOSStationPieceHologram::BeginPlay()
 	}
 }
 
+AActor* AOSStationPieceHologram::FindTrackOf(const AActor* Base)
+{
+	// A property, so no friend is needed for it (as in OSCargoSlideUnder.cpp).
+	static const FObjectPropertyBase* Property = FindFProperty<FObjectPropertyBase>(AFGBuildableTrainPlatform::StaticClass(), TEXT("mRailroadTrack"));
+	return Property && Cast<AFGBuildableTrainPlatform>(Base) ? Cast<AActor>(Property->GetObjectPropertyValue_InContainer(Base)) : nullptr;
+}
+
+AActor* AOSStationPieceHologram::FindBaseOfTrack(const AActor* Track)
+{
+	if (!Track || !Track->GetWorld())
+	{
+		return nullptr;
+	}
+	for (TActorIterator<AFGBuildableTrainPlatform> It(Track->GetWorld()); It; ++It)
+	{
+		if (OpenStations::IsOurs(*It) && FindTrackOf(*It) == Track)
+		{
+			return *It;
+		}
+	}
+	return nullptr;
+}
+
+FHitResult AOSStationPieceHologram::SeenAs(const FHitResult& Hit) const
+{
+	const AOSStationPiece* Built = GetDefault<AOSStationPiece>(GetBuildClass().Get());
+	AActor* Aimed = Hit.GetActor();
+	AActor* Base = nullptr;
+	if (!Built || !Built->SitsOnBase() || !Aimed)
+	{
+		return Hit;
+	}
+	if (const AOSStationPiece* Other = Cast<AOSStationPiece>(Aimed))
+	{
+		Base = Other->SitsOnBase() && Other->GetKind() != Built->GetKind() ? Other->GetBase() : nullptr;
+	}
+	else if (const AFGBuildableRailroadTrack* Track = Cast<AFGBuildableRailroadTrack>(Aimed); Track && Built->GetKind() == EOSPieceKind::Screen)
+	{
+		if (mLastTrack.Get() != Track)
+		{
+			mLastTrack = Track;
+			mLastTrackBase = FindBaseOfTrack(Track);
+		}
+		Base = mLastTrackBase.Get();
+	}
+	if (!Base)
+	{
+		return Hit;
+	}
+	FHitResult OnBase = Hit;
+	OnBase.HitObjectHandle = FActorInstanceHandle(Base);
+	return OnBase;
+}
+
+bool AOSStationPieceHologram::IsValidHitResult(const FHitResult& hitResult) const
+{
+	return Super::IsValidHitResult(SeenAs(hitResult));
+}
+
+bool AOSStationPieceHologram::TrySnapToActor(const FHitResult& hitResult)
+{
+	return Super::TrySnapToActor(SeenAs(hitResult));
+}
+
 void AOSStationPieceHologram::FilterAttachmentPoints(TArray<const FFGAttachmentPoint*>& Points, AFGBuildable* pBuildable, const FHitResult& HitResult) const
 {
 	Super::FilterAttachmentPoints(Points, pBuildable, HitResult);
@@ -106,7 +176,7 @@ USceneComponent* AOSStationPieceHologram::SetupComponent(USceneComponent* attach
 	// Meshes only: a copied spot light must stay off in the preview.
 	if (Cast<UPrimitiveComponent>(Made) && componentTemplate)
 	{
-		for (const FName Tag : { FName(TEXT("OSKit_S")), FName(TEXT("OSKit_C")), FName(TEXT("OSKit_K")), FName(TEXT("OSKit_F")) })
+		for (const FName& Tag : AOSStationPiece::AllKitTags())
 		{
 			if (componentTemplate->ComponentHasTag(Tag))
 			{
@@ -128,7 +198,9 @@ void AOSStationPieceHologram::PostHologramPlacement(const FHitResult& hitResult,
 	AActor* SnapOwner = GetSnappedOwner();
 	const AOSStationPiece* Gantry = Cast<AOSStationPiece>(SnapOwner);   // a footbridge's or stairs' is a walkway: neither crane nor half
 	// A walkway on a crane gantry: the narrow catwalk; on one showing the other half: that half's (only walkways have those).
-	const FName Wanted = AOSStationPiece::KitTagFor(AOSStationPiece::GetBaseKind(Gantry ? Gantry->GetBase() : SnapOwner), Gantry && Gantry->CarriesCrane(),
+	const AOSStationPiece* Built = GetDefault<AOSStationPiece>(GetBuildClass().Get());
+	const FName Wanted = Built && Built->GetKind() == EOSPieceKind::Screen ? AOSStationPiece::ScreenKitTagFor(SnapOwner)
+		: AOSStationPiece::KitTagFor(AOSStationPiece::GetBaseKind(Gantry ? Gantry->GetBase() : SnapOwner), Gantry && Gantry->CarriesCrane(),
 		Gantry && Gantry->IsFarHalf());
 	if (Wanted == mShownKitTag)
 	{
@@ -151,6 +223,21 @@ void AOSStationPieceHologram::GetIgnoredClearanceActors(TSet<AActor*>& IgnoredAc
 	if (AActor* SnappedOwner = GetSnappedOwner())
 	{
 		IgnoredActors.Add(SnappedOwner);
+		// A gantry and a status screen share a base: the gantry's box reaches past its foot, over the screen's place. Not
+		// another of the same kind: that is what keeps a base from getting two.
+		const AOSStationPiece* Built = GetDefault<AOSStationPiece>(GetBuildClass().Get());
+		if (const UOSPieceRegistry* Registry = UOSPieceRegistry::Get(GetWorld()); Registry && Built && Built->SitsOnBase())
+		{
+			TArray<AOSStationPiece*> Sitting;
+			Registry->GetSittingOn(SnappedOwner, Sitting, true);
+			for (AOSStationPiece* Piece : Sitting)
+			{
+				if (Piece->GetKind() != Built->GetKind())
+				{
+					IgnoredActors.Add(Piece);
+				}
+			}
+		}
 		for (AOSStationPiece* Under = Cast<AOSStationPiece>(SnappedOwner); Under; Under = Under->GetParentPiece())
 		{
 			IgnoredActors.Add(Under);

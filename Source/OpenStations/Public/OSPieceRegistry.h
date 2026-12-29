@@ -28,6 +28,8 @@ public:
 	 * first tick (a gantry spawned this frame).
 	 */
 	void GetGantriesOn(const AActor* Base, TArray<AOSStationPiece*>& Out, bool bIncludeUnlinked = false) const;
+	/** Everything that sits right on a base: its gantry and its status screen. */
+	void GetSittingOn(const AActor* Base, TArray<AOSStationPiece*>& Out, bool bIncludeUnlinked = false) const;
 	/**
 	 * True the first time it's asked for this base until ReleasePairCheck: a base's BeginPlay runs through two of our
 	 * hooks (platform and station or cargo), and only one of them may schedule its pair completion.

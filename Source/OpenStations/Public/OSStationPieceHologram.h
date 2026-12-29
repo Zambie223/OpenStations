@@ -35,6 +35,12 @@ public:
 	 * first and only then looks for a compatible point of ours, so an incompatible nearer point (e.g. a gantry's own
 	 * foot socket, 3.7 m from its walkway slot) made walkways fail to snap (showcase #7). */
 	virtual void FilterAttachmentPoints(TArray<const FFGAttachmentPoint*>& Points, AFGBuildable* pBuildable, const FHitResult& HitResult) const override;
+	/** Aiming at what belongs to a base counts as aiming at the base (see SeenAs). */
+	virtual bool IsValidHitResult(const FHitResult& hitResult) const override;
+	virtual bool TrySnapToActor(const FHitResult& hitResult) override;
+	/** Our base whose own track this is, or null; and a base's own track. */
+	static AActor* FindBaseOfTrack(const AActor* Track);
+	static AActor* FindTrackOf(const AActor* Base);
 	/** Shows the preview's kit set for what it snapped to (the hologram's parts are copies, so the piece can't). */
 	virtual void PostHologramPlacement(const FHitResult& hitResult, bool callForChildren) override;
 
@@ -50,9 +56,18 @@ protected:
 
 private:
 	AActor* GetSnappedOwner() const;
+	/**
+	 * The hit as if it were on the base, where something of the base's hides the base itself. A status screen: the base's own
+	 * track (nearly all there is to aim at on an under-track base, whose rims lie level with the ground) and its gantry. A
+	 * gantry: the base's status screen, which stands in front of its slot. Anything else is returned as it is.
+	 */
+	FHitResult SeenAs(const FHitResult& Hit) const;
 
 	/** Preview parts of a kit set and their set's tag. */
 	TArray<TPair<TWeakObjectPtr<USceneComponent>, FName>> mKitParts;
 	/** The set shown now (none until the first placement update). */
 	FName mShownKitTag;
+	/** The track looked up last and its base: the aim rests on one track for many frames. */
+	mutable TWeakObjectPtr<const AActor> mLastTrack;
+	mutable TWeakObjectPtr<AActor> mLastTrackBase;
 };

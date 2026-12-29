@@ -87,12 +87,22 @@ UOSAttach_GroundSocket::UOSAttach_GroundSocket()
 	mAllowedAttachmentPointSnapTypes.Add(UOSAttach_WalkwayGroundSlot::StaticClass());
 }
 
+UOSAttach_BaseScreenSlot::UOSAttach_BaseScreenSlot()
+{
+	mAllowedAttachmentPointSnapTypes.Add(UOSAttach_ScreenSocket::StaticClass());
+}
+
+UOSAttach_ScreenSocket::UOSAttach_ScreenSocket()
+{
+	mAllowedAttachmentPointSnapTypes.Add(UOSAttach_BaseScreenSlot::StaticClass());
+}
+
 bool OpenStations::IsSocketType(const TSubclassOf<UFGAttachmentPointType> Type)
 {
 	return Type == UOSAttach_GantrySocket::StaticClass() || Type == UOSAttach_WalkwaySocket::StaticClass()
 		|| Type == UOSAttach_MiddleSocket::StaticClass() || Type == UOSAttach_BridgeSocket::StaticClass()
 		|| Type == UOSAttach_StairsSocket::StaticClass() || Type == UOSAttach_LinkSocket::StaticClass()
-		|| Type == UOSAttach_GroundSocket::StaticClass();
+		|| Type == UOSAttach_GroundSocket::StaticClass() || Type == UOSAttach_ScreenSocket::StaticClass();
 }
 
 namespace

@@ -11,6 +11,7 @@ class AFGBuildable;
  * (UFGAttachmentPointComponent + AFGBuildableHologram). Each "socket" type on a piece snaps only to its matching "slot"
  * type on what it sits on:
  *   base   OSAttach_BaseGantrySlot  <- OSAttach_GantrySocket     gantry
+ *   base   OSAttach_BaseScreenSlot  <- OSAttach_ScreenSocket     freight status screen (freight and fluid bases)
  *   gantry OSAttach_GantryTopSlot   <- OSAttach_WalkwaySocket    walkway
  *   gantry OSAttach_GantryMiddleSlot <- OSAttach_MiddleSocket    middle span (over the next track)
  *   walkway OSAttach_WalkwayBridgeSlot <- OSAttach_BridgeSocket  footbridge (across the pair of tracks)
@@ -139,6 +140,22 @@ class OPENSTATIONS_API UOSAttach_GroundSocket : public UOSAttachmentPointTypeBas
 	GENERATED_BODY()
 public:
 	UOSAttach_GroundSocket();
+};
+
+UCLASS()
+class OPENSTATIONS_API UOSAttach_BaseScreenSlot : public UOSAttachmentPointTypeBase
+{
+	GENERATED_BODY()
+public:
+	UOSAttach_BaseScreenSlot();
+};
+
+UCLASS()
+class OPENSTATIONS_API UOSAttach_ScreenSocket : public UOSAttachmentPointTypeBase
+{
+	GENERATED_BODY()
+public:
+	UOSAttach_ScreenSocket();
 };
 
 namespace OpenStations

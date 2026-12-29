@@ -325,11 +325,13 @@ SCHEMATICS = {
 
 # ---- Phase 3: gantries, walkway, end stops ----------------------------------------------------------------------
 PIECE_CLASS = "/Script/OpenStations.OSStationPiece"
+SCREEN_CLASS = "/Script/OpenStations.OSStatusScreen"  # its child: the freight status screen
 ATTACH = "/Script/OpenStations.OSAttach_{}"
 STEEL_BEAM = f"{GAME}/Resource/Parts/SteelPlate/Desc_SteelPlate.Desc_SteelPlate_C"  # internal name of the Steel Beam
 STEEL_PIPE = f"{GAME}/Resource/Parts/SteelPipe/Desc_SteelPipe.Desc_SteelPipe_C"
 IRON_PLATE = f"{GAME}/Resource/Parts/IronPlate/Desc_IronPlate.Desc_IronPlate_C"
 IRON_ROD = f"{GAME}/Resource/Parts/IronRod/Desc_IronRod.Desc_IronRod_C"
+CABLE = f"{GAME}/Resource/Parts/Cable/Desc_Cable.Desc_Cable_C"
 
 # Piece space (cm). A base has one gantry slot, on its deck side; a gantry's socket is its origin, at its foot. Pieces are 16 m along the track (X), like the bases.
 
@@ -339,7 +341,9 @@ IRON_ROD = f"{GAME}/Resource/Parts/IronRod/Desc_IronRod.Desc_IronRod_C"
 # the same place in base space: the beam (the vanilla gantry's, at its vanilla height) reaches the pair midpoint (base
 # Y -400), so rows of mixed bases line up and the middle pieces need one height.
 KIT_SETS = {"S": (972.0, 0.0), "C": (1095.0, 740.0)}
-KIT_TAG = {"S": "OSKit_S", "C": "OSKit_C", "K": "OSKit_K", "F": "OSKit_F"}
+KIT_TAG = {"S": "OSKit_S", "C": "OSKit_C", "K": "OSKit_K", "F": "OSKit_F", "W": "OSKit_W", "T": "OSKit_T"}
+# The sets that show until the piece knows its base, and in the build preview.
+START_KITS = (None, "S", "W")
 # Walkways have two more sets: the narrow catwalk on a crane gantry (Freight/Fluid Gantry on a freight/fluid base),
 # K; and the catwalk of the station gantry's other half on a station/empty base, F (S mirrored along the track).
 WALKWAY_KITS = ("S", "C", "K", "F")
@@ -375,6 +379,31 @@ def has_gantry_slot(piece):
     if piece in VERTICAL_PLAIN:
         return False
     return not (piece in PIECES and len(PIECES[piece]) > 5 and PIECES[piece][5] and PIECES[piece][5][2] in ("Up",) + VERTICAL_DIRECTIONS)
+
+
+# Freight status screen: one slot per freight or fluid base. Its panel stands over the outer wall, in front of the gantry's foot
+# (which ends at base Y 1188), on two legs down the wall's face (Y 1190..1205, up to Z 724) between the ports (free for
+# |X| < 185, and under Z 690 not even that on fluid bases, whose pipe port is in the middle). Lifts on ports above keep
+# |X| > 340 at the same Y. Over- and under-track bases have no wall: it stands on the frame's +Y rail (top Z 1680, or 0), set W
+# or T of its legs (AOSStationPiece::ScreenKitTagFor).
+SCREEN_WALL_SLOT = (0.0, 1205.0, 857.0)
+SCREEN_STAND = 100.0         # the T legs: the slot is this far over the rail
+SCREEN_PANEL = ((-150.0, 10.0, 20.0), (150.0, 22.0, 212.0))   # the painted panel, in the piece's frame (+Y in front)
+SCREEN_FACE = (288.0, 180.0)                                   # the picture (OSStatusScreen.cpp TargetSize has its shape)
+SCREEN_FACE_TAG = "OSScreenFace"
+SCREEN_LEG_X = 130.0
+SCREEN_LEGS = {"W": (-167.0, 200.0), "T": (-100.0, 130.0)}     # kit set -> (foot Z, length)
+
+
+def screen_slot(piece):
+    """(location, yaw) of a base's screen slot, or None (stations and empty bases)."""
+    if piece not in CARGO:
+        return None
+    if piece in VERTICAL:
+        return (0.0, VERTICAL_POST_Y, frame_rail_z(piece) + 50.0 * VERTICAL_BEAM_SCALE + SCREEN_STAND), SAME_WAY
+    return SCREEN_WALL_SLOT, SAME_WAY
+
+
 WALKWAY_ON_GANTRY = (0.0, -372.0, 0.0)  # a walkway's pivot relative to its gantry's pivot (Modular Stations 2.0)
 
 # One-sided bases (Modular Stations 2.0 geometry, measured in survey s2): the track at Y=0, the deck from the track's
@@ -448,6 +477,7 @@ for _style in TWO_HALVES:
 PLACEHOLDER_MESHES["NameSign"] = ((-22.0, -572.0, -92.0), (22.0, 572.0, 92.0))
 PLACEHOLDER_MESHES["PortBack"] = ((-98.0, -1.0, 78.0), (98.0, 1.0, 273.0))
 PLACEHOLDER_MATERIAL = "/Game/FactoryGame/Buildable/-Shared/Material/MI_Factory_01"
+SCREEN_FACE_MESH = f"{MESH_DIR}/SM_OS_ScreenFace"   # ours, a flat picture area: not cut from anything
 SEED_MESH = "/Engine/BasicShapes/Cube"  # duplicated, then rebuilt as our slab (Python has no StaticMesh factory)
 # Vanilla cargo visuals to hide (kept as components: code looks some of them up). The container box stays (the cargo
 # slide's target, OSCargoSlideComponent.cpp). The ladders stood outside the new footprint or inside the deck block.
@@ -584,7 +614,15 @@ STATION_PIECES["Ground"] = (
     + [((200.0, STAIRS_LENGTH - _STRETCH * (_i + 0.5), 105.0 - GROUND_DROP / 2.0 - _GROUND_STRETCH_DROP * (_i + 0.5)),
         (190.0, _STRETCH, 160.0 + _GROUND_STRETCH_DROP)) for _i in range(4)],
     [("OS_Socket", "GroundSocket", (0.0, 0.0, 0.0), 0.0, None)])
-STATION_PIECE_ORDER = ["Gantry_Station", "Gantry_Freight", "Gantry_Fluid", "Walkway", "Bridge", "Stairs", "Link", "Ground", "Span_Station", "Span_Freight", "Span_Fluid"]
+# Clearance: the panel. The gantry's box reaches over it: AOSStationPieceHologram lets those two share a base.
+STATION_PIECES["Screen"] = (
+    "SCREEN", "Freight Status Screen", "Shows whether a freight or fluid base loads or unloads trains, how full it is, what is in it, and "
+    "how much its belts or pipes bring in and take out. Snaps onto the base, over its outer wall (on an over- or under-track base, "
+    "onto its frame). Needs no power.",
+    [(IRON_PLATE, 4), (CABLE, 2)],
+    (tuple((SCREEN_PANEL[0][_i] + SCREEN_PANEL[1][_i]) / 2.0 for _i in range(3)), (296.0, 12.0, 190.0)),
+    [("OS_Socket", "ScreenSocket", (0.0, 0.0, 0.0), 0.0, None)])
+STATION_PIECE_ORDER = ["Gantry_Station", "Gantry_Freight", "Gantry_Fluid", "Walkway", "Bridge", "Stairs", "Link", "Ground", "Screen", "Span_Station", "Span_Freight", "Span_Fluid"]
 PIECES_SCHEMATIC = "Pieces"
 
 # ---- Build menu: our own tab, its sections and quick-switch groups ----
@@ -600,10 +638,10 @@ MENU_SECTIONS = [
     ("Freight", "Freight Bases", list(CARGO_PIECES["Freight"])),
     ("Fluid", "Fluid Bases", list(CARGO_PIECES["Fluid"])),
     ("Empty", "Empty Bases", ["Empty", "EmptyOver", "EmptyUnder"]),
-    ("Pieces", "Gantries and Gantry Pieces", list(STATION_PIECE_ORDER)),
+    ("Pieces", "Gantries and Add-ons", list(STATION_PIECE_ORDER)),
 ]
 # Quick switch (the game's key that cycles between related buildings while one is in the build gun): each base family,
-# the three gantries and the three middle spans. The walkway, footbridge and stairs have no relatives.
+# the three gantries and the three middle spans. The walkway, footbridge, stairs and screen have no relatives.
 QUICK_SWITCH = {
     "Station": ["Station", "StationRight", "StationOver", "StationUnder"],
     "Freight": list(CARGO_PIECES["Freight"]),
@@ -706,6 +744,12 @@ def kit_for(name):
     if name == "Link":
         return [(placeholder("Link"), (0.0, 0.0, 0.0), 0.0, (1.0, 1.0, 1.0), "S", []),
                 (placeholder("LinkEnd"), (0.0, -LINK_LENGTH, LINK_RISE), 0.0, (1.0, 1.0, 1.0), "S", [BEAM_END_TAG])]
+    if name == "Screen":
+        (x0, y0, z0), (x1, y1, z1) = SCREEN_PANEL
+        parts = [(BEAM, (0.0, (y0 + y1) / 2.0, z0), 0.0, ((x1 - x0) / 100.0, (y1 - y0) / 100.0, (z1 - z0) / 100.0), None, []),
+                 (SCREEN_FACE_MESH, (0.0, y1 + 0.5, (z0 + z1) / 2.0), 0.0, (1.0, 1.0, 1.0), None, [SCREEN_FACE_TAG])]
+        return parts + [(SIGN_LEG_MESH, (x, 0.0, foot), 0.0, (1.0, 1.0, length / 200.0), kit, [])
+                        for kit, (foot, length) in SCREEN_LEGS.items() for x in (-SCREEN_LEG_X, SCREEN_LEG_X)]
     if name == "Bridge":
         # The end railing's place is where the deck ends: AOSStationPiece::GetBridgeTip reads it.
         return ([(placeholder(f"Bridge_{kit}"), (0.0, 0.0, 0.0), 0.0, (1.0, 1.0, 1.0), kit, []) for kit in BRIDGE_KITS]
@@ -845,6 +889,32 @@ def get_or_create_blueprint(directory, name, parent_class):
 
 def make_placeholder_mesh(name):
     """Builds /OpenStations/Meshes/SM_OS_<name>: a plain box of ours. OSRuntimeSlice.cpp replaces its mesh data at load."""
+    lo, hi = PLACEHOLDER_MESHES[name]
+    faces = []
+    for axis in range(3):
+        u, v = (axis + 1) % 3, (axis + 2) % 3
+        for outward, bound in ((-1.0, lo), (1.0, hi)):
+            corners = []
+            for cu, cv in ((lo[u], lo[v]), (hi[u], lo[v]), (hi[u], hi[v]), (lo[u], hi[v])):
+                point = [0.0, 0.0, 0.0]
+                point[axis], point[u], point[v] = bound[axis], cu, cv
+                corners.append((point, (point[u] / 400.0, point[v] / 400.0)))
+            # The mesh build's face normal is (P2-P0)x(P1-P0): this corner order faces -axis, so flip it for the + side.
+            if outward > 0:
+                corners.reverse()
+            faces.append(corners)
+    make_own_mesh(name, faces)
+    info(f"SM_OS_{name}: placeholder box {lo}..{hi}")
+
+
+def make_screen_face():
+    """The status screen's picture area: one flat face toward +Y, the picture upright for someone in front of it."""
+    w, h = SCREEN_FACE[0] / 2.0, SCREEN_FACE[1] / 2.0
+    make_own_mesh("ScreenFace", [[((-w, 0.0, -h), (0.0, 1.0)), ((w, 0.0, -h), (1.0, 1.0)), ((w, 0.0, h), (1.0, 0.0)), ((-w, 0.0, h), (0.0, 0.0))]])
+
+
+def make_own_mesh(name, faces):
+    """Builds /OpenStations/Meshes/SM_OS_<name> from four-cornered faces of ours: [[(point, uv)] * 4]."""
     asset_path = f"{MESH_DIR}/SM_OS_{name}"
     if unreal.EditorAssetLibrary.does_asset_exist(asset_path):
         unreal.EditorAssetLibrary.delete_asset(asset_path)
@@ -856,38 +926,25 @@ def make_placeholder_mesh(name):
         fail(f"{name}: material {PLACEHOLDER_MATERIAL} missing")
     slot = unreal.StaticMaterial(material_interface=material, material_slot_name="Placeholder")
     mesh.set_editor_property("static_materials", [slot])
-    lo, hi = PLACEHOLDER_MESHES[name]
     desc = unreal.StaticMesh.create_static_mesh_description(mesh)
     group = desc.create_polygon_group()
     desc.set_polygon_group_material_slot_name(group, slot.get_editor_property("material_slot_name"))
-    for axis in range(3):
-        u, v = (axis + 1) % 3, (axis + 2) % 3
-        for outward, bound in ((-1.0, lo), (1.0, hi)):
-            corners = []
-            for cu, cv in ((lo[u], lo[v]), (hi[u], lo[v]), (hi[u], hi[v]), (lo[u], hi[v])):
-                point = [0.0, 0.0, 0.0]
-                point[axis], point[u], point[v] = bound[axis], cu, cv
-                corners.append(point)
-            # The mesh build's face normal is (P2-P0)x(P1-P0): this corner order faces -axis, so flip it for the + side.
-            if outward > 0:
-                corners.reverse()
-            ids = []
-            for point in corners:
-                vertex = desc.create_vertex()
-                desc.set_vertex_position(vertex, unreal.Vector(*point))
-                instance = desc.create_vertex_instance(vertex)
-                desc.set_vertex_instance_uv(instance, unreal.Vector2D(point[u] / 400.0, point[v] / 400.0), 0)
-                ids.append(instance)
-            desc.create_triangle(group, [ids[0], ids[1], ids[2]])
-            desc.create_triangle(group, [ids[0], ids[2], ids[3]])
+    for corners in faces:
+        ids = []
+        for point, uv in corners:
+            vertex = desc.create_vertex()
+            desc.set_vertex_position(vertex, unreal.Vector(*point))
+            instance = desc.create_vertex_instance(vertex)
+            desc.set_vertex_instance_uv(instance, unreal.Vector2D(*uv), 0)
+            ids.append(instance)
+        desc.create_triangle(group, [ids[0], ids[1], ids[2]])
+        desc.create_triangle(group, [ids[0], ids[2], ids[3]])
     body_setup = mesh.get_editor_property("body_setup")
     if body_setup is None:
         fail(f"{asset_path}: the seed mesh has no body setup")
     body_setup.set_editor_property("collision_trace_flag", unreal.CollisionTraceFlag.CTF_USE_COMPLEX_AS_SIMPLE)
     mesh.build_from_static_mesh_descriptions([desc], False, False)  # full build: the cook needs the source model
     save(mesh, f"SM_OS_{name}")
-    info(f"SM_OS_{name}: placeholder box {lo}..{hi}")
-    return mesh
 
 
 def save(asset, label):
@@ -1368,6 +1425,8 @@ def make_piece(piece, menu):
         slot_y, slot_z = BASE_GANTRY_SLOT[piece]
         # The gantry faces like the base (mirrored base: turned around), as Modular Stations' gantries do; see SAME_WAY.
         add_attachment_point(blueprint, "OS_GantrySlot", "BaseGantrySlot", (0.0, side * slot_y, slot_z), SAME_WAY if side > 0 else OPPOSITE_WAY)
+    if screen_slot(piece):
+        add_attachment_point(blueprint, "OS_ScreenSlot", "BaseScreenSlot", *screen_slot(piece))
     unreal.BlueprintEditorLibrary.compile_blueprint(blueprint)
     save(blueprint, f"Build_OS_{piece}")
 
@@ -1408,7 +1467,7 @@ def make_piece(piece, menu):
 
 
 def make_schematic(group, recipes, icon):
-    display = SCHEMATICS[group][0] if group in SCHEMATICS else "Gantries and Gantry Pieces"
+    display = SCHEMATICS[group][0] if group in SCHEMATICS else "Gantries and Add-ons"
     blueprint, cls, cdo = get_or_create_blueprint(f"{ROOT}/Schematics", f"Schematic_OS_{group}", unreal.FGSchematic)
     cdo.set_editor_property("m_type", unreal.SchematicType.EST_CUSTOM)
     cdo.set_editor_property("m_display_name", f"Open Stations: {display}")
@@ -1448,7 +1507,7 @@ def clearances_of(name):
 def make_station_piece(name, menu, order):
     kind, display, description, cost, _, points = STATION_PIECES[name]
     directory = f"{ROOT}/Buildable/Pieces"
-    blueprint, build_class, cdo = get_or_create_blueprint(directory, f"Build_OS_{name}", must_load_class(PIECE_CLASS))
+    blueprint, build_class, cdo = get_or_create_blueprint(directory, f"Build_OS_{name}", must_load_class(SCREEN_CLASS if name == "Screen" else PIECE_CLASS))
     cdo.set_editor_property("m_display_name", display)
     cdo.set_editor_property("m_description", description)
     cdo.set_editor_property("m_kind", getattr(unreal.OSPieceKind, kind))
@@ -1482,11 +1541,11 @@ def make_station_piece(name, menu, order):
         part.set_editor_property("relative_rotation", unreal.Rotator(roll=0.0, pitch=0.0, yaw=yaw))
         part.set_editor_property("relative_scale3d", unreal.Vector(*scale))
         # The ladder segments are looks only (their ladder box is the climbable part).
-        part.set_collision_profile_name("NoCollision" if mesh_path == LADDER_MESH else "BlockAllExceptCamera")
+        part.set_collision_profile_name("NoCollision" if mesh_path in (LADDER_MESH, SCREEN_FACE_MESH) else "BlockAllExceptCamera")
         part.set_editor_property("component_tags", [unreal.Name(t) for t in ([KIT_TAG[kit]] if kit else []) + extra_tags])
-        # The station-base set (S) shows until the piece knows its base (and in the build preview); the other sets
+        # A starting set (S, or W for the screen) shows until the piece knows its base (and in the build preview); the other sets
         # start hidden. AOSStationPiece::ApplyKitSet switches them at runtime.
-        shown = kit in (None, "S")
+        shown = kit in START_KITS
         part.set_editor_property("visible", shown)
         if not shown:
             part.set_collision_enabled(unreal.CollisionEnabled.NO_COLLISION)
@@ -1582,11 +1641,12 @@ def main():
     menu = make_menu()
     for mesh_name in sorted(PLACEHOLDER_MESHES):
         make_placeholder_mesh(mesh_name)
+    make_screen_face()
     # A mesh no longer in PLACEHOLDER_MESHES would otherwise stay in Content and ship, unused (as SM_OS_Part once did).
     for asset in unreal.EditorAssetLibrary.list_assets(MESH_DIR, recursive=False):
         package = asset.split(".")[0]
         short = package.rsplit("/", 1)[-1]
-        if short.startswith("SM_OS_") and short[len("SM_OS_"):] not in PLACEHOLDER_MESHES:
+        if short.startswith("SM_OS_") and short[len("SM_OS_"):] not in (*PLACEHOLDER_MESHES, "ScreenFace"):
             if not unreal.EditorAssetLibrary.delete_asset(package):
                 fail(f"could not remove the stale mesh {package}")
             info(f"Removed stale mesh {package}")

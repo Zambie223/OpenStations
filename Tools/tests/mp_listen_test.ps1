@@ -12,10 +12,10 @@
 # -Mode crane|over|under: the host runs that loader film (-OpenStationsDevFilm) instead of the showcase, with the
 # client brought next to the filmed bases, and saves its world as OSMPTest_<mode>. The client logs each transfer (TRANSFER lines) and shoots
 # the first of each kind (shots\client\Client_<kind>_00.png); the host's frames go to <OutDir>\film.
-#   powershell -NoProfile -ExecutionPolicy Bypass -File mp_listen_test.ps1 [-Zip <path>] [-WaitSeconds 1200] [-Mode showcase|crane|over|under]
+#   powershell -NoProfile -ExecutionPolicy Bypass -File mp_listen_test.ps1 [-Zip <path>] [-WaitSeconds 1800] [-Mode showcase|crane|over|under]
 param(
   [string]$Zip = 'M:\Satismod\sfmod-openstations\Saved\ArchivedPlugins\OpenStations\OpenStations-Windows.zip',
-  [int]$WaitSeconds = 1200,
+  [int]$WaitSeconds = 1800,
   [ValidateSet('showcase', 'crane', 'over', 'under')] [string]$Mode = 'showcase',
   [double]$StartRamGB = 10, [double]$StartCommitGB = 14, [double]$FloorRamGB = 1, [double]$FloorCommitGB = 2,
   [string]$OutDir = 'M:\Satismod\BuildTemp\openstations-tests\mp-listen',

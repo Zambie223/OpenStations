@@ -147,10 +147,17 @@ void UOSPieceRegistry::RefreshBeamEnds()
 
 void UOSPieceRegistry::GetGantriesOn(const AActor* Base, TArray<AOSStationPiece*>& Out, const bool bIncludeUnlinked) const
 {
+	TArray<AOSStationPiece*> Sitting;
+	GetSittingOn(Base, Sitting, bIncludeUnlinked);
+	Out.Append(Sitting.FilterByPredicate([](const AOSStationPiece* Piece) { return Piece->GetKind() == EOSPieceKind::Gantry; }));
+}
+
+void UOSPieceRegistry::GetSittingOn(const AActor* Base, TArray<AOSStationPiece*>& Out, const bool bIncludeUnlinked) const
+{
 	for (const TWeakObjectPtr<AOSStationPiece>& Entry : Pieces)
 	{
 		AOSStationPiece* Piece = Entry.Get();
-		if (!Piece || !Base || Piece->GetKind() != EOSPieceKind::Gantry)
+		if (!Piece || !Base || !Piece->SitsOnBase())
 		{
 			continue;
 		}
@@ -209,7 +216,7 @@ void UOSPieceRegistry::GetOrphans(TArray<AOSStationPiece*>& Out) const
 		{
 			continue;
 		}
-		const bool bLinked = Piece->GetKind() == EOSPieceKind::Gantry ? IsValid(Piece->GetBase()) : IsValid(Piece->GetParentPiece());
+		const bool bLinked = Piece->SitsOnBase() ? IsValid(Piece->GetBase()) : IsValid(Piece->GetParentPiece());
 		if (!bLinked)
 		{
 			Out.Add(Piece);

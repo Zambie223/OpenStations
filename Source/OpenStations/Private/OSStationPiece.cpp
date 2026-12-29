@@ -49,6 +49,7 @@ namespace
 		case EOSPieceKind::Stairs: return UOSAttach_StairsSocket::StaticClass();
 		case EOSPieceKind::Link: return UOSAttach_LinkSocket::StaticClass();
 		case EOSPieceKind::Ground: return UOSAttach_GroundSocket::StaticClass();
+		case EOSPieceKind::Screen: return UOSAttach_ScreenSocket::StaticClass();
 		default: return UOSAttach_MiddleSocket::StaticClass();
 		}
 	}
@@ -63,6 +64,7 @@ namespace
 		case EOSPieceKind::Stairs: return UOSAttach_WalkwayStairsSlot::StaticClass();
 		case EOSPieceKind::Link: return UOSAttach_WalkwayLinkSlot::StaticClass();
 		case EOSPieceKind::Ground: return UOSAttach_WalkwayGroundSlot::StaticClass();
+		case EOSPieceKind::Screen: return UOSAttach_BaseScreenSlot::StaticClass();
 		default: return UOSAttach_GantryMiddleSlot::StaticClass();
 		}
 	}
@@ -77,10 +79,19 @@ namespace
 	const FName OSKitTagC(TEXT("OSKit_C"));
 	const FName OSKitTagK(TEXT("OSKit_K"));
 	const FName OSKitTagF(TEXT("OSKit_F"));
+	const FName OSKitTagW(TEXT("OSKit_W"));
+	const FName OSKitTagT(TEXT("OSKit_T"));
+	const FName OSAllKitTags[] = { OSKitTagS, OSKitTagC, OSKitTagK, OSKitTagF, OSKitTagW, OSKitTagT };
 	bool IsKitPart(const UActorComponent* Component)
 	{
-		return Component->ComponentHasTag(OSKitTagS) || Component->ComponentHasTag(OSKitTagC) || Component->ComponentHasTag(OSKitTagK)
-			|| Component->ComponentHasTag(OSKitTagF);
+		for (const FName& Tag : OSAllKitTags)
+		{
+			if (Component->ComponentHasTag(Tag))
+			{
+				return true;
+			}
+		}
+		return false;
 	}
 	/** Of two gantries facing each other, the one that shows the other half: facing is the way its tower stands from its
 	 * track (actor +Y), and exactly one of two opposite directions passes. */
@@ -807,8 +818,23 @@ void AOSStationPiece::UpdateHalf(const TArray<AOSStationPiece*>& Others)
 	}
 }
 
+TConstArrayView<FName> AOSStationPiece::AllKitTags()
+{
+	return OSAllKitTags;
+}
+
+FName AOSStationPiece::ScreenKitTagFor(const AActor* Base)
+{
+	const OpenStations::FBaseFootprint* Footprint = Base ? OpenStations::BaseHooks::FindFootprint(Base->GetClass()) : nullptr;
+	return Footprint && Footprint->Placement != OpenStations::EOSBasePlacement::Side ? OSKitTagT : OSKitTagW;
+}
+
 FName AOSStationPiece::WantedKitTag() const
 {
+	if (mKind == EOSPieceKind::Screen)
+	{
+		return ScreenKitTagFor(GetBase());
+	}
 	const AOSStationPiece* Gantry = mKind == EOSPieceKind::Walkway && IsValid(mParentPiece) ? mParentPiece.Get() : nullptr;
 	return KitTagFor(GetBaseKind(GetBase()), Gantry && Gantry->CarriesCrane(), Gantry && Gantry->IsFarHalf());
 }
@@ -895,7 +921,7 @@ void AOSStationPiece::RefreshPowerLinks()
 
 	if (mKind != EOSPieceKind::Gantry)
 	{
-		if (IsValid(mParentPiece))
+		if (IsValid(mParentPiece))   // a screen has none, and needs no power
 		{
 			Link(mParentPiece->mHiddenPower);
 		}

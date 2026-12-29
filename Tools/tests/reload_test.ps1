@@ -5,8 +5,8 @@
 # Phase 2: the kept save is loaded (-OpenStationsDevReloadCheck): every vertical belt port must have exactly one hole
 #   (kept, or made on load for the stripped base) and every connected lift must still be snapped to its port's hole.
 # Then the lift counts are compared with phase 1's: "RELOAD ROUND TRIP PASS/FAIL".
-# -Pieces: phase 1 is the showcase's pair group (gantries, walkways, footbridges, spans) instead of the hookup, and every
-#   piece's PIECESTATE line must be the same after the load as before the save.
+# -Pieces: phase 1 is the showcase's pair and screen groups (gantries, walkways, footbridges, spans, status screens) instead of
+#   the hookup, and every piece's PIECESTATE line must be the same after the load as before the save, and every screen right.
 # -ZipBefore <path>: phase 1 runs with that (older, dev) build instead: a save from an older version, loaded by this one.
 #   powershell -NoProfile -ExecutionPolicy Bypass -File reload_test.ps1 [-Zip <path>] [-ZipBefore <path>] [-Pieces]
 param(
@@ -26,7 +26,7 @@ foreach ($d in $One, $Two) { New-Item -ItemType Directory -Force $d | Out-Null; 
 if ($Pieces) {
   "=== phase 1: the showcase's pair group, save ($ZipBefore)"
   & "$PSScriptRoot\showcase_test.ps1" -Zip $ZipBefore -WaitSeconds 1500 -OutDir $One -Session $Session -ResX 1280 -ResY 720 `
-    -ShowcaseOnly 'pair+dismantle' -GameFlags @('-OpenStationsDevShowcase', "-OpenStationsShowcaseSave=$SaveName") -KeepSave $SaveName
+    -ShowcaseOnly 'pair+screen+dismantle' -GameFlags @('-OpenStationsDevShowcase', "-OpenStationsShowcaseSave=$SaveName") -KeepSave $SaveName
 } else {
 "=== phase 1: hookup, strip one base, save ($ZipBefore)"
 & "$PSScriptRoot\showcase_test.ps1" -Zip $ZipBefore -WaitSeconds 1500 -OutDir $One -Session $Session -ResX 1280 -ResY 720 `
@@ -75,6 +75,9 @@ if ($Pieces) {
   }
   "RELOAD PIECES $(if ($same -gt 0 -and $same -eq $states[$One].Count) { 'PASS' } else { 'FAIL' }): $same of $($states[$One].Count) piece(s) the same after the load"
   if ($same -eq 0) { $failed++ }
+  $screens = @(Select-String -Path "$Two\FactoryGame.log" -Pattern '\] SCREEN (PASS|FAIL): ' | ForEach-Object { $_.Line -replace '^.*\] SCREEN', 'RELOAD SCREEN' } | Sort-Object -Unique)
+  $screens
+  if ($screens.Count -eq 0 -or ($screens -match 'SCREEN FAIL')) { $failed++; "RELOAD SCREENS FAIL: $($screens.Count) status screen(s) checked" }
 }
 Select-String -Path "$Two\FactoryGame.log" -Pattern 'RELOAD DONE:|Port holes for' | ForEach-Object { $_.Line -replace '^.*LogOpenStations: ', '' }
 if ($checks -eq 0) { "RELOAD ROUND TRIP FAIL: phase 2 checked no base"; exit 2 }

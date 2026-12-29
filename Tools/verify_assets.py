@@ -194,6 +194,7 @@ def verify_station_piece(name):
     if not (build and recipe):
         return
     check(unreal.MathLibrary.class_is_child_of(build, load_class(spec.PIECE_CLASS)), f"Build_OS_{name} is not an OSStationPiece")
+    check((kind == "SCREEN") == unreal.MathLibrary.class_is_child_of(build, load_class(spec.SCREEN_CLASS)), f"Build_OS_{name} status screen class")
     cdo = unreal.get_default_object(build)
     check(cdo.get_editor_property("m_kind") == getattr(unreal.OSPieceKind, kind), f"Build_OS_{name} kind")
     check(cdo.get_editor_property("m_carries_crane") == (name in spec.CRANE_GANTRIES), f"Build_OS_{name} crane flag")
@@ -215,7 +216,7 @@ def verify_station_piece(name):
         check(near(loc.x, location[0]) and near(loc.y, location[1]) and near(loc.z, location[2]), f"Build_OS_{name}.{part_name} location {loc}")
         tags = [str(t) for t in part.get_editor_property("component_tags")]
         check(tags == ([spec.KIT_TAG[kit]] if kit else []) + extra_tags, f"Build_OS_{name}.{part_name} tags {tags}")
-        check(part.get_editor_property("visible") == (kit in (None, "S")), f"Build_OS_{name}.{part_name} visibility")
+        check(part.get_editor_property("visible") == (kit in spec.START_KITS), f"Build_OS_{name}.{part_name} visibility")
     # Ladders (walkways): the vanilla ladder class, placed per set, tagged; only the station-base set's starts active.
     for ladder_name, location, yaw, _, kit in spec.ladders_for(name):
         _, ladder = spec.find_subobject(blueprint, ladder_name)
@@ -304,6 +305,13 @@ def verify_base_slots():
                 want = spec.SAME_WAY if spec.DECK_SIDE.get(piece, 1.0) > 0 else spec.OPPOSITE_WAY
                 got_yaw = slot.get_editor_property("relative_rotation").yaw
                 check(near((got_yaw - want + 540.0) % 360.0 - 180.0, 0.0), f"Build_OS_{piece}.{slot_name} yaw {got_yaw}, expected {want}")
+        # The status screen's slot: freight and fluid bases only.
+        _, slot = spec.find_subobject(blueprint, "OS_ScreenSlot") if blueprint else (None, None)
+        want = spec.screen_slot(piece)
+        check((slot is not None) == (want is not None), f"Build_OS_{piece} screen slot {slot}, expected {want}")
+        if slot is not None and want is not None:
+            at = slot.get_editor_property("relative_location")
+            check(near(at.x, want[0][0]) and near(at.y, want[0][1]) and near(at.z, want[0][2]), f"Build_OS_{piece}.OS_ScreenSlot at {at}, expected {want}")
         # No factory legs: hidden with the vanilla mesh, but the look-at outline drew them (dev43).
         for legs in (spec.legs_components(blueprint) if blueprint else []):
             sockets = list(legs.get_editor_property("m_leg_socket_names"))
@@ -413,12 +421,19 @@ def verify_placeholder_meshes():
               unreal.CollisionTraceFlag.CTF_USE_COMPLEX_AS_SIMPLE, f"{mesh.get_name()} collision is not per-polygon")
 
 
+def verify_screen_face():
+    """The status screen's picture area: our own flat face, two triangles."""
+    mesh = unreal.load_asset(spec.SCREEN_FACE_MESH)
+    check(mesh is not None and mesh.get_num_lods() == 1 and mesh.get_num_triangles(0) == 2, f"{spec.SCREEN_FACE_MESH} is not the flat face")
+
+
 for piece_name in spec.PIECES:
     verify_piece(piece_name)
 for station_piece in spec.STATION_PIECE_ORDER:
     verify_station_piece(station_piece)
 verify_base_slots()
 verify_placeholder_meshes()
+verify_screen_face()
 verify_schematics()
 verify_icons()
 verify_menu()

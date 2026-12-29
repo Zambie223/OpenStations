@@ -115,7 +115,7 @@ namespace OpenStations
 		{ { TEXT("FluidUnderSide"), TEXT("FluidInUnderSide"), TEXT("FluidOutUnderSide") } },
 	};
 
-	/** Gantries, walkway, footbridge, stairs and middle spans (AOSStationPiece Blueprints). */
+	/** Gantries, walkway, footbridge, stairs, status screen and middle spans (AOSStationPiece Blueprints). */
 	inline constexpr FPieceInfo StationPieces[] = {
 		{ TEXT("Gantry_Station"),  TEXT("/OpenStations/Buildable/Pieces/Recipe_OS_Gantry_Station.Recipe_OS_Gantry_Station_C") },
 		{ TEXT("Gantry_Freight"),  TEXT("/OpenStations/Buildable/Pieces/Recipe_OS_Gantry_Freight.Recipe_OS_Gantry_Freight_C") },
@@ -125,6 +125,7 @@ namespace OpenStations
 		{ TEXT("Stairs"),          TEXT("/OpenStations/Buildable/Pieces/Recipe_OS_Stairs.Recipe_OS_Stairs_C") },
 		{ TEXT("Link"),            TEXT("/OpenStations/Buildable/Pieces/Recipe_OS_Link.Recipe_OS_Link_C") },
 		{ TEXT("Ground"),          TEXT("/OpenStations/Buildable/Pieces/Recipe_OS_Ground.Recipe_OS_Ground_C") },
+		{ TEXT("Screen"),          TEXT("/OpenStations/Buildable/Pieces/Recipe_OS_Screen.Recipe_OS_Screen_C") },
 		{ TEXT("Span_Station"),    TEXT("/OpenStations/Buildable/Pieces/Recipe_OS_Span_Station.Recipe_OS_Span_Station_C") },
 		{ TEXT("Span_Freight"),    TEXT("/OpenStations/Buildable/Pieces/Recipe_OS_Span_Freight.Recipe_OS_Span_Freight_C") },
 		{ TEXT("Span_Fluid"),      TEXT("/OpenStations/Buildable/Pieces/Recipe_OS_Span_Fluid.Recipe_OS_Span_Fluid_C") },

@@ -391,13 +391,13 @@ void OpenStations::BaseHooks::Install()
 			{
 				return;
 			}
-			TArray<AOSStationPiece*> Gantries;
-			Registry->GetGantriesOn(Self, Gantries);
-			for (AOSStationPiece* Gantry : Gantries)
+			TArray<AOSStationPiece*> Sitting;   // the gantry and the status screen
+			Registry->GetSittingOn(Self, Sitting);
+			for (AOSStationPiece* Piece : Sitting)
 			{
-				OutChildren.AddUnique(Gantry);
+				OutChildren.AddUnique(Piece);
 				TArray<AOSStationPiece*> Children;
-				Registry->GetAllAbove(Gantry, Children);
+				Registry->GetAllAbove(Piece, Children);
 				for (AOSStationPiece* Child : Children)
 				{
 					OutChildren.AddUnique(Child);
@@ -516,7 +516,7 @@ void OpenStations::BaseHooks::OnBaseBeganPlay(AFGBuildableTrainPlatform* Self, c
 				int32 Adopted = 0;
 				for (AOSStationPiece* Piece : Orphans)
 				{
-					if (Piece->GetKind() == EOSPieceKind::Gantry && Piece->ResolveAttachment(TEXT("base begun play")))
+					if (Piece->SitsOnBase() && Piece->ResolveAttachment(TEXT("base begun play")))
 					{
 						++Adopted;
 					}
@@ -525,8 +525,8 @@ void OpenStations::BaseHooks::OnBaseBeganPlay(AFGBuildableTrainPlatform* Self, c
 				{
 					// Each orphan attaches to whichever base has a slot at its position, not necessarily this one (convert t6
 					// read like one Empty base had taken all 256).
-					UE_LOG(LogOpenStations, Log, TEXT("%s begun play: %d orphaned gantr%s resolved to the bases at their positions"), *Self->GetName(),
-						Adopted, Adopted == 1 ? TEXT("y") : TEXT("ies"));
+					UE_LOG(LogOpenStations, Log, TEXT("%s begun play: %d orphaned piece%s resolved to the bases at their positions"), *Self->GetName(),
+						Adopted, Adopted == 1 ? TEXT("") : TEXT("s"));
 				}
 			}));
 			// A freshly built base (not a loaded one) behind a base with a gantry gets the matching gantry,

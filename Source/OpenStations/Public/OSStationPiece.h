@@ -22,7 +22,9 @@ enum class EOSPieceKind : uint8
 	/** Connecting stairs: along a station or empty base's walkway up to the higher one of the next base (freight, fluid). */
 	Link,
 	/** Ground stairs: from the wide walkway of a freight or fluid base with ports below, down behind the base to the ground. */
-	Ground
+	Ground,
+	/** Freight status screen (AOSStatusScreen): sits on a freight or fluid base, as a gantry does. */
+	Screen
 };
 
 /** What a gantry sits on; decides which model it shows. */
@@ -37,11 +39,12 @@ enum class EOSBaseKind : uint8
 };
 
 /**
- * A gantry, walkway, footbridge, flight of stairs or middle span of an Open Stations platform.
+ * A gantry, walkway, footbridge, flight of stairs, middle span or status screen of an Open Stations platform.
  *
  * - Snaps with attachment points (see OSAttachmentPointTypes.h): a gantry onto a base, a walkway onto a gantry, a span
  *   onto a gantry's middle slot (over the next track), a footbridge onto a walkway's front, stairs onto its back,
- *   connecting stairs onto its floor, ground stairs onto the back of a freight or fluid base's.
+ *   connecting stairs onto its floor, ground stairs onto the back of a freight or fluid base's, a status screen onto
+ *   a freight or fluid base.
  * - A footbridge reaches the pair midpoint and closes its end with a railing while no other footbridge's end is there at
  *   the same height; its walkway opens its front railing for it.
  * - A gantry closes its beam with the vanilla beam end while nothing continues it (no span on its middle slot, no other
@@ -96,21 +99,27 @@ public:
 	bool IsFreePartner() const { return bFreePartner; }
 
 	EOSPieceKind GetKind() const { return mKind; }
-	/** True for gantries (they sit on a base); every other piece sits on a gantry, or a footbridge or stairs on a walkway. */
-	bool SitsOnBase() const { return mKind == EOSPieceKind::Gantry; }
+	/** True for gantries and status screens (they sit on a base); every other piece sits on a gantry, or a footbridge or stairs
+	 * on a walkway. */
+	bool SitsOnBase() const { return mKind == EOSPieceKind::Gantry || mKind == EOSPieceKind::Screen; }
 	/** A gantry that brings the vanilla crane to the freight or fluid base it stands on (OSCraneDrive). */
 	bool CarriesCrane() const { return mCarriesCrane; }
 	/** Whether a base has a gantry slot (bases with ports above have none). */
 	static bool HasGantrySlot(const AFGBuildable* Base);
 	/** The base platform this piece belongs to (for the others: that of the piece they sit on). */
 	AFGBuildable* GetBase() const;
-	/** The piece this one sits on (its gantry, or the walkway of a footbridge or stairs), or null for a gantry. */
+	/** The piece this one sits on (its gantry, or the walkway of a footbridge or stairs), or null for a gantry or a screen. */
 	AOSStationPiece* GetParentPiece() const { return mParentPiece; }
 
 	/** Kit set tag for a base kind: OSKit_C for freight/fluid, OSKit_S otherwise; OSKit_K (the narrow catwalk) for a walkway
 	 * on a crane gantry over a freight/fluid base; OSKit_F for a walkway on a gantry showing the other half (IsFarHalf) over
 	 * a station or empty base. */
 	static FName KitTagFor(EOSBaseKind Kind, bool bCraneWalkway = false, bool bFarHalfWalkway = false);
+	/** A status screen's legs: OSKit_W clamps it to the outer wall of a base beside the track, OSKit_T stands it on the frame
+	 * of an over- or under-track one. */
+	static FName ScreenKitTagFor(const AActor* Base);
+	/** Every kit set tag there is. */
+	static TConstArrayView<FName> AllKitTags();
 
 	/**
 	 * Whether one of this piece's attachment points belongs to its active kit set (untagged points always do). The
@@ -272,7 +281,7 @@ protected:
 	UPROPERTY(VisibleAnywhere, Category = "Open Stations")
 	TObjectPtr<UFGPowerConnectionComponent> mHiddenPower;
 
-	/** For a gantry: its base. For every other piece: null (see mParentPiece). */
+	/** For a gantry or a screen: its base. For every other piece: null (see mParentPiece). */
 	UPROPERTY(SaveGame, ReplicatedUsing = OnRep_Attachment)
 	TObjectPtr<AFGBuildable> mBase;
 

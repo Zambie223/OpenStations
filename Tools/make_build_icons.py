@@ -47,7 +47,7 @@ WALKWAY_LIKE = ("Bridge", "Stairs", "Link", "Ground")
 
 def kind_of(name):
     """(cargo type, placement suffix) of a menu entry, e.g. FluidUnderSide -> ("Fluid", "UnderSide")."""
-    if name == "Walkway" or name in WALKWAY_LIKE:
+    if name in ("Walkway", "Screen") or name in WALKWAY_LIKE:
         return None, None
     if "_" in name:  # pieces: Gantry_Fluid, Span_Freight
         return name.rsplit("_", 1)[1], None
